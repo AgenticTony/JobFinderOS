@@ -716,7 +716,10 @@ def _tailor_into(db: Session, draft: ApplicationDraft, job: JobPosting,
         correction = (
             "Your previous output contained claims that cannot be traced "
             "to your CV and may be fabrications: "
-            + ", ".join(sorted({c.value.split("|")[0] for c in high}))
+            # Each claim is quoted (WO-19 A): it is document text, and the
+            # prompt tells the model where a claim ends by its quotes.
+            + ", ".join(json.dumps(value, ensure_ascii=False) for value in
+                        sorted({c.value.split("|")[0] for c in high}))
             + ". Regenerate the documents WITHOUT these claims — every "
             "employer, date, credential and metric must exist in the "
             "original CV."

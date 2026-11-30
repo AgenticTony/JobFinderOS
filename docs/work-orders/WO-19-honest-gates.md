@@ -1,6 +1,6 @@
 # WO-19 — Honest gates II: work rights, language requirements, posting trust boundary
 
-> Priority: P1 · Depends on: none · Status: **part B executed 2026-09-15** (see execution record below); parts A (posting trust boundary) and C (language-requirement flag) designed, not started
+> Priority: P1 · Depends on: none · Status: **part B executed 2026-09-15** and **part A 2026-12-01** (see execution records below; the paid checks for A are still owed); part C (language-requirement flag) designed, not started
 > Origin: 2026-09-08 competitive review of `MadsLorentzen/ai-job-search`
 > (the only production-grade repo surveyed across three; see session
 > notes). Its evaluation framework ships three protections we lack.
@@ -40,6 +40,23 @@ declared → FAIL; declared but the stated bar plausibly higher
 ("fluent" vs B1) → **FLAG and surface, never silently drop**; at or
 below → pass. The FLAG principle is the borrow: the human is the
 tiebreaker, not the gate.
+
+## Execution record — part A (2026-12-01)
+
+Branch `feat/wo19a-tailor-judge-trust-boundary`; replaces draft PR #188.
+
+- The posting travels in one `<job_posting>` block and the judged document
+  in one `<tailored_document>` block. A tag carried by any text in those
+  messages is escaped in place, never deleted.
+- The tailor prompt states the boundary rules (`TAILORING_PROMPT_MAJOR` t3,
+  `TAILOR_INPUT_COMPOSITION_VERSION` 3 → 4, pin `t3-0f22773f`). The
+  correction loop puts each claim it names in double quotes.
+- The judge treats directives aimed at it as claims to evaluate. Ordinary
+  requests to the employer are not claims about the person.
+- **Not here:** the match prompt is byte-identical. Its boundary belongs to
+  the task that already owes the re-score.
+- **Owed after merge (paid):** RUN_FABRICATION t2 vs t3, and one run of the
+  AC-1 fixture on the production provider.
 
 ## Execution record — part B (2026-09-15, session 1)
 
