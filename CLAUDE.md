@@ -201,7 +201,7 @@ matches are never re-opened; undecided ones flip for a strictly better copy.
   the model toward posting-only terms, quoted team names, or non-CV
   practicalities. Measured before/after per WO-02 discipline; rate pairs and
   residual classes in the WO-02 addendum. The tailor prompt is versioned:
-  `AIService.tailoring_prompt_version()` = `t2-2f8f4e86` (input-composition v2: the WO-23 vouched-facts block), pinned in
+  `AIService.tailoring_prompt_version()` = `t3-3f11abd6` (input-composition v4: the WO-19 A trust blocks), pinned in
   `TestTailorPromptCraft` — silent edits fail CI like the match prompt.
 - Prompt version: `AIService.matching_prompt_version()` — SHA-256 of the prompt
   text; any accidental edit changes the version and calibration tests fail

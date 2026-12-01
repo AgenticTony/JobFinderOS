@@ -30,6 +30,7 @@ from app.models import Application, ApplicationDraft, JobPosting, MatchResult, P
 from app.services import pdf_service
 from app.services.ai_service import ai_service_available, get_ai_service
 from app.services.cv_service import build_profile_context
+from app.services.fabrication import claim_text
 from app.services.matcher_service import _job_text
 
 logger = logging.getLogger(__name__)
@@ -99,7 +100,7 @@ def fabrication_block_error(cv_text: str, high) -> str:
     """The Layer C block message. Names the unsupported claims and, when
     the CV has lines near them, quotes those lines — the fix is on screen
     instead of a support question."""
-    named = ", ".join(sorted({str(c.value).split("|")[0] for c in high}))
+    named = ", ".join(sorted({claim_text(c) for c in high}))
     msg = (
         "Blocked by the fabrication guard: the tailored document "
         f"repeatedly asserts claims your CV does not support ({named})."
@@ -702,7 +703,7 @@ def _tailor_into(db: Session, draft: ApplicationDraft, job: JobPosting,
             draft.fabrication_blocked = True
             draft.status = "failed"
             named = ", ".join(
-                sorted({c.value.split("|")[0] for c in high})
+                sorted({claim_text(c) for c in high})
             )
             draft.error = fabrication_block_error(profile.cv_text, high)
             db.add(draft)
@@ -716,7 +717,10 @@ def _tailor_into(db: Session, draft: ApplicationDraft, job: JobPosting,
         correction = (
             "Your previous output contained claims that cannot be traced "
             "to your CV and may be fabrications: "
-            + ", ".join(sorted({c.value.split("|")[0] for c in high}))
+            # Each claim is quoted (WO-19 A): it is document text, and the
+            # prompt tells the model where a claim ends by its quotes.
+            + ", ".join(json.dumps(value, ensure_ascii=False) for value in
+                        sorted({claim_text(c) for c in high}))
             + ". Regenerate the documents WITHOUT these claims — every "
             "employer, date, credential and metric must exist in the "
             "original CV."

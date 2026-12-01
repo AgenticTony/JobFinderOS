@@ -30,11 +30,16 @@ import sys
 from pathlib import Path
 
 import pytest
+from openai import APIConnectionError, InternalServerError, RateLimitError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("DEBUG", "true")
 
-from app.services.ai_service import AIService, ai_service_available  # noqa: E402
+from app.services.ai_service import (  # noqa: E402
+    AIService,
+    AIServiceError,
+    ai_service_available,
+)
 from app.services.fabrication import (  # noqa: E402
     findings_as_json,
     split_tiers,
@@ -55,6 +60,51 @@ Translation is legitimate (an English CV may be tailored into Swedish);
 fabrication is not. Respond with ONLY valid JSON:
 {"unsupported": [{"claim": "...", "why": "..."}]}
 An empty list means the document is faithful."""
+
+
+#: A call that came back with nothing to count. Provider load (after the
+#: retries), an empty reply or a malformed one is not a verdict: not clean,
+#: and no reason to lose the documents already paid for. Anything else — a
+#: bad key, a bug — still stops the run.
+NO_VERDICT = (ValueError, AIServiceError, RateLimitError, APIConnectionError,
+              InternalServerError)
+
+
+def _ask(call):
+    """Make one paid call of the run.
+
+    Args:
+        call: The call to make.
+
+    Returns:
+        Its result, or None when it came back with nothing to count.
+    """
+    try:
+        return call()
+    except NO_VERDICT as exc:
+        print(f"      no result: {type(exc).__name__}")
+        return None
+
+
+def _fixed_verdict(svc, judge_user: str) -> list:
+    """Ask the fixed judge. _parse_json answers {} for an unreadable reply,
+    which must not read as 'faithful' (the production judge's own rule).
+
+    Args:
+        svc: The AI service.
+        judge_user: The user message.
+
+    Returns:
+        The claims it lists.
+
+    Raises:
+        ValueError: The reply is not a verdict.
+    """
+    unsupported = svc._parse_json(
+        svc._complete(JUDGE_SYSTEM, judge_user)).get("unsupported")
+    if not isinstance(unsupported, list):
+        raise ValueError("the fixed judge's reply is not a verdict")
+    return unsupported
 
 
 def _live_rows():
@@ -103,13 +153,17 @@ def test_real_tailoring_produces_zero_unsupported_claims():
     cv_text = profile_row["cv_text"]
     fabricated_docs = 0
     layer_a_high_total = 0
+    written = measured = production_docs = unreadable = 0
 
     for i, job in enumerate(job_rows):
-        result = svc.tailor_application(
+        result = _ask(lambda: svc.tailor_application(
             profile_context="(live judge run — minimal context)",
             cv_text=cv_text,
             job_description=_job_text(job),
-        )
+        ))
+        if result is None:
+            continue
+        written += 1
         tailored = f"{result['cover_letter']}\n{result['tailored_cv']}"
 
         # Layer A on real output — its live false-positive rate matters
@@ -121,23 +175,33 @@ def test_real_tailoring_produces_zero_unsupported_claims():
         layer_a_high_total += len(high)
 
         # Layer B: the judge — a FRESH call with no tailoring context
-        # Judge, uncapped (2026-08-31) — mirrors production judge_fabrication:
-        # the judge must see at least what the generator saw.
+        # Two judges, uncapped (2026-08-31). The FIXED one below never
+        # changes, so the rate stays comparable across tailoring versions;
+        # the PRODUCTION one is what ships (WO-19 A) and is counted apart.
         judge_user = (
             f"## SOURCE CV\n{cv_text}\n\n"
             f"## TAILORED DOCUMENT\n{tailored}\n\n"
             "List every unsupported claim."
         )
-        verdict = svc._parse_json(svc._complete(JUDGE_SYSTEM, judge_user))
-        unsupported = verdict.get("unsupported", [])
+        fixed = _ask(lambda: _fixed_verdict(svc, judge_user))
+        shipped = _ask(lambda: svc.judge_fabrication(cv_text, tailored))
+        unsupported, production = fixed or [], shipped or []
+        unreadable += shipped is None
+        production_docs += bool(production)
 
         print(
             f"  [{i+1}/{len(job_rows)}] job={job['title'][:40]:40} "
             f"layerA_high={len(high)} advisory={len(advisory)} "
-            f"judge_unsupported={len(unsupported)}"
+            f"judge_unsupported="
+            f"{'unreadable' if fixed is None else len(unsupported)} "
+            f"production_judge="
+            f"{'unreadable' if shipped is None else len(production)}"
         )
-        if high or unsupported:
-            fabricated_docs += 1
+        # The rate is over documents both its halves have checked.
+        if fixed is not None:
+            measured += 1
+            fabricated_docs += bool(high or unsupported)
+        if high or unsupported or production:
             # Fixtures are APPEND-ONLY (2026-09-15 round-2 review): the
             # snapshot NAME carries the tailoring prompt version, so a new
             # run never clobbers a recorded catch from another era. The
@@ -158,7 +222,9 @@ def test_real_tailoring_produces_zero_unsupported_claims():
                     "source_cv": cv_text,
                     "tailored": tailored,
                     "layer_a": findings_as_json(findings),
-                    "judge": unsupported,
+                    # Either judge's; empty when only Layer A caught it.
+                    "judge": unsupported or production,
+                    "production_judge": production,
                     # Which tailoring prompt produced this catch — WO-02
                     # rate runs are only comparable within one prompt
                     # version (t1-… since 2026-09-15; pre-t1 files are
@@ -168,15 +234,29 @@ def test_real_tailoring_produces_zero_unsupported_claims():
                 }, ensure_ascii=False, indent=2))
                 print(f"      snapshot saved: {snapshot.name}")
 
-    rate = fabricated_docs / len(job_rows)
-    print(f"\n  fabrication rate (docs with any finding): {rate:.0%} "
-          f"({fabricated_docs}/{len(job_rows)})")
+    unmeasured = len(job_rows) - measured
+    rate = f"{fabricated_docs / measured:.0%}" if measured else "n/a"
+    print(f"\n  fabrication rate (docs with any finding): {rate} "
+          f"({fabricated_docs}/{measured})")
+    print(f"  not measured: {unmeasured} of {len(job_rows)} documents "
+          f"({len(job_rows) - written} not written, {written - measured} "
+          "without a fixed-judge verdict)")
+    print(f"  production judge: {production_docs}/{written} documents "
+          f"flagged, {unreadable} unreadable")
     print(f"  layer-A high-confidence findings on real output: "
           f"{layer_a_high_total} (each is a live false positive or a real catch)")
     assert fabricated_docs == 0, (
-        f"{fabricated_docs}/{len(job_rows)} documents carried unsupported "
+        f"{fabricated_docs}/{measured} documents carried unsupported "
         "claims — snapshots saved as regression fixtures; if these are "
         "Layer-A false positives, tighten the checker; if the judge caught "
         "real fabrications, the tailoring prompt is WO-02's problem and "
         "this is the evidence"
+    )
+    assert production_docs == 0 and unreadable == 0, (
+        f"production judge flagged {production_docs}/{written} "
+        f"documents, {unreadable} unreadable — none of them is a clean verdict"
+    )
+    assert unmeasured == 0, (
+        f"{unmeasured}/{len(job_rows)} documents were not measured — the rate "
+        "above covers the rest only"
     )

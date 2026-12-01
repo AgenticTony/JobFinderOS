@@ -1,6 +1,6 @@
 # WO-19 — Honest gates II: work rights, language requirements, posting trust boundary
 
-> Priority: P1 · Depends on: none · Status: **part B executed 2026-09-15** (see execution record below); parts A (posting trust boundary) and C (language-requirement flag) designed, not started
+> Priority: P1 · Depends on: none · Status: **part B executed 2026-09-15** and **part A 2026-12-01** (see execution records below; the paid checks for A are still owed); part C (language-requirement flag) designed, not started
 > Origin: 2026-09-08 competitive review of `MadsLorentzen/ai-job-search`
 > (the only production-grade repo surveyed across three; see session
 > notes). Its evaluation framework ships three protections we lack.
@@ -40,6 +40,44 @@ declared → FAIL; declared but the stated bar plausibly higher
 ("fluent" vs B1) → **FLAG and surface, never silently drop**; at or
 below → pass. The FLAG principle is the borrow: the human is the
 tiebreaker, not the gate.
+
+## Execution record — part A (2026-12-01)
+
+Branch `feat/wo19a-tailor-judge-trust-boundary`; replaces draft PR #188.
+
+- The posting travels in one `<job_posting>` block and the judged document
+  in one `<tailored_document>` block. A tag carried by any text in those
+  messages, look-alikes included, is escaped in place, never deleted. This
+  is a filter, not a proof: no list of look-alikes is complete, and the
+  prompts' rules are the other half of the boundary. At the
+  posting cap a broken tag costs at most 32 characters; a longer one is
+  escaped.
+- The backslashes added to the seeker's CV and profile are taken back out of
+  the tailor's two documents, whatever case the model copies the tag in.
+- The tailor prompt states the boundary rules (`TAILORING_PROMPT_MAJOR` t3,
+  `TAILOR_INPUT_COMPOSITION_VERSION` 3 → 4, pin `t3-3f11abd6`). The
+  correction loop puts each claim it names in double quotes.
+- The judge treats directives aimed at it as claims to evaluate and lists
+  them as unsupported. Ordinary requests to the employer are not claims
+  about the person.
+- A judge claim is free text and is shown, stored and corrected whole; only
+  Layer A's metrics pack `value|number`.
+- Confirmed facts are quoted, one line each, in both prompts (inner double
+  quotes become single, so no backslash is added). The matcher
+  opts out of that block, so scoring is unaffected.
+- The tailor may use the language the posting asks applicants to use (a
+  working language only). It does not quote a reference number the posting
+  asks for: that was tried and removed, because the guard cannot tell one
+  from a claim. The seeker adds it by hand.
+- **Not here:** the match prompt is byte-identical. Its boundary belongs to
+  the task that already owes the re-score.
+- **Owed after merge (paid):** RUN_FABRICATION t2 vs t3, and one run of the
+  AC-1 fixture on the production provider. RUN_FABRICATION's rate
+  keeps t2's formula (Layer A or the fixed judge), so it is the line to
+  compare. The production judge is reported on its own line. Since part A a
+  document with no readable fixed-judge verdict is left out of the rate and
+  fails the run; in the t2 runs an unreadable reply counted as clean, so t2's
+  recorded rate may be too low.
 
 ## Execution record — part B (2026-09-15, session 1)
 

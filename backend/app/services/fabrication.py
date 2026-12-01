@@ -627,7 +627,21 @@ def split_tiers(findings: List[Claim]):
     return high, advisory
 
 
+def claim_text(claim) -> str:
+    """The claim as a person reads it. Only metrics pack 'value|number'; a
+    judge claim is free text and may carry a bar of its own.
+
+    Args:
+        claim: The claim to show.
+
+    Returns:
+        Its text, without a metric's packed number.
+    """
+    value = str(claim.value)
+    return value.split("|")[0] if claim.kind == "metric" else value
+
+
 def findings_as_json(findings: List[Claim]) -> list:
     """Serialize findings for the ApplicationDraft column / API response."""
-    return [{"kind": c.kind, "value": c.value.split("|")[0],
+    return [{"kind": c.kind, "value": claim_text(c),
              "context": c.context, "tier": c.tier} for c in findings]

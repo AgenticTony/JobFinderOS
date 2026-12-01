@@ -2894,10 +2894,7 @@ class TestLiveCatchFixturesLoadBearing:
     production checker."""
 
     def test_every_snapshot_loads_and_layer_a_reproduces(self):
-        import json
         from pathlib import Path
-
-        from app.services.fabrication import unsupported_claims
 
         d = Path(__file__).parent / "fixtures" / "fabrication"
         snapshots = sorted(d.glob("live_catch_*.json"))
@@ -2922,10 +2919,25 @@ class TestLiveCatchFixturesLoadBearing:
             f"recorded catches missing from disk: {expected - present} — "
             "a production catch was dropped without replacing its fixture"
         )
+        self._check(snapshots)
+
+    @staticmethod
+    def _check(snapshots):
+        """Assert that each snapshot records a catch that still reproduces.
+
+        Args:
+            snapshots: Paths of the snapshot files.
+        """
+        import json
+
+        from app.services.fabrication import unsupported_claims
+
         for snap in snapshots:
             data = json.loads(snap.read_text())
-            assert data.get("judge"), f"{snap.name}: no judge catches recorded"
-            for c in data["judge"]:
+            # Layer A alone can be the catch (the harness saves it too).
+            assert data.get("judge") or data.get("layer_a"), (
+                f"{snap.name}: no catches recorded")
+            for c in data.get("judge") or []:
                 assert c.get("claim"), f"{snap.name}: judge entry without claim"
             # Layer A findings recorded in the snapshot must still be
             # produced by the CURRENT checker (deterministic half)
@@ -2939,6 +2951,24 @@ class TestLiveCatchFixturesLoadBearing:
                     f"{snap.name}: recorded Layer-A catches {claims - now} "
                     "no longer reproduce — a checker change lost a real catch"
                 )
+
+    def test_a_layer_a_only_snapshot_is_a_catch(self, tmp_path):
+        """What the harness writes when neither judge flags anything; and a
+        snapshot without any catch is still refused."""
+        import json
+
+        snap = tmp_path / "live_catch_1_t0.json"
+        data = {"source_cv": "Built billing in Python.",
+                "tailored": "Built billing in Python since 1999.",
+                "layer_a": [{"kind": "year", "value": "1999"}], "judge": []}
+        snap.write_text(json.dumps(data))
+        self._check([snap])
+        snap.write_text(json.dumps(dict(data, layer_a=[])))
+        with pytest.raises(AssertionError, match="no catches recorded"):
+            self._check([snap])
+        snap.write_text(json.dumps(dict(data, tailored="Built billing.")))
+        with pytest.raises(AssertionError, match="no longer reproduce"):
+            self._check([snap])
 
 
 class TestAICostRecording:
@@ -5100,7 +5130,7 @@ class TestTailorPromptLanguageRule:
 #: If the prompt text changes, AIService.tailoring_prompt_version()
 #: changes and the pinned test fails — bump DELIBERATELY and re-run
 #: RUN_FABRICATION before/after (WO-02).
-TAILORED_PROMPT_VERSION = "t2-e399d106"  # WO-19 B: input-composition v3 (work-rights line)
+TAILORED_PROMPT_VERSION = "t3-3f11abd6"  # WO-19 A: t3 trust boundary, input-composition v4
 
 
 class TestTailorPromptCraft:

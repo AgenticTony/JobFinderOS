@@ -98,8 +98,25 @@ def confirmed_facts_block(lines) -> str:
 
     One implementation shared by build_profile_context (vouched facts)
     and the draft guard source (this draft's attestations) — duplicated
-    presentations are how one side drifts and the other doesn't."""
-    items = [str(line).strip() for line in (lines or []) if str(line).strip()]
+    presentations are how one side drifts and the other doesn't.
+
+    Each fact is one quoted line (WO-19 A): a confirmed claim began as
+    tailored text, so it can carry posting text, and a line break in it
+    would forge a heading in the source of truth. Inner double quotes become
+    single ones rather than being escaped: the tailor copies facts into
+    documents an employer reads, and a backslash must not go along. The
+    matcher never sees this block.
+
+    Args:
+        lines: The confirmed facts, or None.
+
+    Returns:
+        The block with a leading newline, or ''.
+    """
+    items = [" ".join(str(line).split()) for line in (lines or [])]
+    # A backslash at the end would read as escaping the closing quote.
+    items = [item.replace('"', "'").rstrip("\\ ") for item in items]
+    items = [f'"{item}"' for item in items if item]
     if not items:
         return ""
     return "\n" + CONFIRMED_FACTS_HEADER + "\n" + "\n".join(
