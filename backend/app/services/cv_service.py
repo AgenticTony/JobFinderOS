@@ -16,6 +16,7 @@ row was overwritten and the old file orphaned on disk, surviving erasure.
 """
 
 import hashlib
+import json
 import logging
 import os
 import uuid
@@ -98,8 +99,14 @@ def confirmed_facts_block(lines) -> str:
 
     One implementation shared by build_profile_context (vouched facts)
     and the draft guard source (this draft's attestations) — duplicated
-    presentations are how one side drifts and the other doesn't."""
-    items = [str(line).strip() for line in (lines or []) if str(line).strip()]
+    presentations are how one side drifts and the other doesn't.
+
+    Each fact is one quoted line (WO-19 A): a confirmed claim began as
+    tailored text, so it can carry posting text, and a line break in it
+    would forge a heading in the source of truth. The matcher never sees
+    this block."""
+    items = [" ".join(str(line).split()) for line in (lines or [])]
+    items = [json.dumps(i, ensure_ascii=False) for i in items if i]
     if not items:
         return ""
     return "\n" + CONFIRMED_FACTS_HEADER + "\n" + "\n".join(

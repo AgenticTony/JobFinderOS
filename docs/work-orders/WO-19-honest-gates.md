@@ -49,14 +49,24 @@ Branch `feat/wo19a-tailor-judge-trust-boundary`; replaces draft PR #188.
   in one `<tailored_document>` block. A tag carried by any text in those
   messages is escaped in place, never deleted.
 - The tailor prompt states the boundary rules (`TAILORING_PROMPT_MAJOR` t3,
-  `TAILOR_INPUT_COMPOSITION_VERSION` 3 → 4, pin `t3-0f22773f`). The
+  `TAILOR_INPUT_COMPOSITION_VERSION` 3 → 4, pin `t3-cbca04ef`). The
   correction loop puts each claim it names in double quotes.
-- The judge treats directives aimed at it as claims to evaluate. Ordinary
-  requests to the employer are not claims about the person.
+- The judge treats directives aimed at it as claims to evaluate and lists
+  them as unsupported. Ordinary requests to the employer are not claims
+  about the person.
+- A judge claim is free text and is shown, stored and corrected whole; only
+  Layer A's metrics pack `value|number`.
+- Confirmed facts are quoted, one line each, in both prompts. The matcher
+  opts out of that block, so scoring is unaffected.
+- The tailor may quote the posting's reference number and use the language
+  it asks applicants to use (a working language only). Layer A drops a year
+  that stands only inside that number; every other finding is kept.
 - **Not here:** the match prompt is byte-identical. Its boundary belongs to
   the task that already owes the re-score.
 - **Owed after merge (paid):** RUN_FABRICATION t2 vs t3, and one run of the
-  AC-1 fixture on the production provider.
+  AC-1 fixture on the production provider. RUN_FABRICATION now runs both
+  judges on each document: the fixed one, for comparing t2 with t3, and the
+  production one. t2 (main) has only the fixed judge, so compare that line.
 
 ## Execution record — part B (2026-09-15, session 1)
 

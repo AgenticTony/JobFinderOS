@@ -627,7 +627,55 @@ def split_tiers(findings: List[Claim]):
     return high, advisory
 
 
+def claim_text(claim) -> str:
+    """The claim as a person reads it. Only metrics pack 'value|number'; a
+    judge claim is free text and may carry a bar of its own."""
+    value = str(claim.value)
+    return value.split("|")[0] if claim.kind == "metric" else value
+
+
+# "Reference: 2026-114", "dnr 4.2-2026/77". The token needs a digit plus a
+# letter or separator, so a bare year never counts, and neither does a span
+# of years.
+_REFERENCE_RE = re.compile(
+    r"\b(?:ref(?:erence|erens)?(?:[ -]?(?:number|nummer|no|nr|code|kod|id))?"
+    r"|diarienummer|dnr|job[ -]?id)\b[\s.:#]{0,3}"
+    r"(?P<token>(?=[^\s,;)]*\d)\w+(?:[./-]\w+)*)", re.IGNORECASE)
+_YEAR_SPAN_RE = re.compile(r"(?:19|20)\d{2}(?:[./-](?:19|20)\d{2})?")
+
+
+def _references(text: str) -> list:
+    """Every labelled reference number in the text, as regex matches."""
+    return [m for m in _REFERENCE_RE.finditer(text or "")
+            if not m.group("token").isdigit()
+            and not _YEAR_SPAN_RE.fullmatch(m.group("token"))]
+
+
+def drop_reference_years(findings: List[Claim], document: str,
+                         posting: str) -> List[Claim]:
+    """Drop year findings that are only part of the posting's own reference
+    number ('reference 2026-114'), which the letter is told to quote.
+
+    A year that also stands anywhere else in the document stays flagged, and
+    so does every other kind of finding: the number excuses itself only.
+
+    Args:
+        findings: Layer A findings for the document.
+        document: The text they came from.
+        posting: The posting; only its labelled numbers count.
+
+    Returns:
+        The findings that remain.
+    """
+    known = {m.group("token").casefold() for m in _references(posting)}
+    rest = document
+    for m in reversed(_references(document)):
+        if m.group("token").casefold() in known:
+            rest = rest[:m.start("token")] + " " + rest[m.end("token"):]
+    return [c for c in findings if c.kind != "year" or c.value in rest]
+
+
 def findings_as_json(findings: List[Claim]) -> list:
     """Serialize findings for the ApplicationDraft column / API response."""
-    return [{"kind": c.kind, "value": c.value.split("|")[0],
+    return [{"kind": c.kind, "value": claim_text(c),
              "context": c.context, "tier": c.tier} for c in findings]

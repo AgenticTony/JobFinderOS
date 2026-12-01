@@ -36,6 +36,7 @@ os.environ.setdefault("DEBUG", "true")
 
 from app.services.ai_service import AIService, ai_service_available  # noqa: E402
 from app.services.fabrication import (  # noqa: E402
+    drop_reference_years,
     findings_as_json,
     split_tiers,
     unsupported_claims,
@@ -103,6 +104,7 @@ def test_real_tailoring_produces_zero_unsupported_claims():
     cv_text = profile_row["cv_text"]
     fabricated_docs = 0
     layer_a_high_total = 0
+    fixed_docs = production_docs = 0
 
     for i, job in enumerate(job_rows):
         result = svc.tailor_application(
@@ -117,12 +119,15 @@ def test_real_tailoring_produces_zero_unsupported_claims():
         findings = unsupported_claims(
             cv_text, tailored,
             allowed_names=[job["company"], job["title"]])
+        findings = drop_reference_years(
+            findings, tailored, f"{job['title']}\n{job['description']}")
         high, advisory = split_tiers(findings)
         layer_a_high_total += len(high)
 
         # Layer B: the judge — a FRESH call with no tailoring context
-        # Judge, uncapped (2026-08-31) — mirrors production judge_fabrication:
-        # the judge must see at least what the generator saw.
+        # Two judges, uncapped (2026-08-31). The FIXED one below never
+        # changes, so rates stay comparable across tailoring versions; the
+        # PRODUCTION one is what ships (WO-19 A). Either finding fails.
         judge_user = (
             f"## SOURCE CV\n{cv_text}\n\n"
             f"## TAILORED DOCUMENT\n{tailored}\n\n"
@@ -130,13 +135,17 @@ def test_real_tailoring_produces_zero_unsupported_claims():
         )
         verdict = svc._parse_json(svc._complete(JUDGE_SYSTEM, judge_user))
         unsupported = verdict.get("unsupported", [])
+        production = svc.judge_fabrication(cv_text, tailored)
+        fixed_docs += bool(unsupported)
+        production_docs += bool(production)
 
         print(
             f"  [{i+1}/{len(job_rows)}] job={job['title'][:40]:40} "
             f"layerA_high={len(high)} advisory={len(advisory)} "
-            f"judge_unsupported={len(unsupported)}"
+            f"judge_unsupported={len(unsupported)} "
+            f"production_judge={len(production)}"
         )
-        if high or unsupported:
+        if high or unsupported or production:
             fabricated_docs += 1
             # Fixtures are APPEND-ONLY (2026-09-15 round-2 review): the
             # snapshot NAME carries the tailoring prompt version, so a new
@@ -158,7 +167,9 @@ def test_real_tailoring_produces_zero_unsupported_claims():
                     "source_cv": cv_text,
                     "tailored": tailored,
                     "layer_a": findings_as_json(findings),
-                    "judge": unsupported,
+                    # The fixture test needs a catch here; either judge's.
+                    "judge": unsupported or production,
+                    "production_judge": production,
                     # Which tailoring prompt produced this catch — WO-02
                     # rate runs are only comparable within one prompt
                     # version (t1-… since 2026-09-15; pre-t1 files are
@@ -171,6 +182,8 @@ def test_real_tailoring_produces_zero_unsupported_claims():
     rate = fabricated_docs / len(job_rows)
     print(f"\n  fabrication rate (docs with any finding): {rate:.0%} "
           f"({fabricated_docs}/{len(job_rows)})")
+    print(f"  fixed judge: {fixed_docs}, production judge: "
+          f"{production_docs} of {len(job_rows)} documents flagged")
     print(f"  layer-A high-confidence findings on real output: "
           f"{layer_a_high_total} (each is a live false positive or a real catch)")
     assert fabricated_docs == 0, (
