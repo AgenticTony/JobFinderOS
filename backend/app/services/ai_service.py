@@ -23,9 +23,7 @@ import random
 import re
 import threading
 import time
-import unicodedata
 from contextlib import contextmanager
-from itertools import islice
 from typing import Any, Dict, Optional
 
 import httpx
@@ -38,6 +36,12 @@ from openai import (
 )
 
 from app.core.config import settings
+from app.services.block_tags import (
+    added_escapes,
+    escape_block_tags,
+    remove_added_escapes,
+    untrusted_block_content,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +104,8 @@ CV_GUARD_CHARS = 100_000
 # explicitly marked block (tags below) instead of inline in the user
 # message, with the boundary stated in the system prompt. A delimiter that
 # arrives INSIDE the untrusted text is rewritten in place — visibly, never
-# deleted — so it cannot open or close the block it landed in.
+# deleted — so it does not open or close the block it landed in
+# (block_tags.py says what counts as one, and what it cannot recognise).
 JOB_POSTING_TAG = "job_posting"
 
 # The tailor's posting cap, unchanged by this work order: the [:6000] the
@@ -109,136 +114,6 @@ JOB_POSTING_TAG = "job_posting"
 JOB_POSTING_MAX_CHARS = 6000
 
 TAILORED_DOCUMENT_TAG = "tailored_document"
-
-
-# What a spoofed tag hides behind. The reader is a model, which does not
-# need our exact bytes to take a tag for a tag: an opening bracket (ASCII,
-# full-width or an HTML entity), then the name in any width or case, with
-# anything that is neither a letter nor a digit in between. Only another
-# bracket or the escape's own backslash ends the search.
-# A character that is not an ASCII letter may stand in for any letter of the
-# name (other alphabets, digits), so there is no alphabet list either.
-_TAG_OPENER = re.compile(
-    "[<\uff1c\ufe64\u226e\u2039\u3008\u2329\u27e8]"
-    "|&(?:amp;)*(?:lt|#0*60|#x0*3c);?", re.IGNORECASE)
-_TAG_STOPS = frozenset("<\\\u2039\u3008\u27e8")
-#: Letters by category that draw nothing.
-_INVISIBLE_LETTERS = frozenset("\u115f\u1160\u3164")
-
-
-def _tag_letters(text: str, start: int):
-    """Read text as a lenient reader of tag names would: every character
-    that is not noise, folded to plain case and width.
-
-    Args:
-        text: The text to read.
-        start: Where to start.
-
-    Yields:
-        (letter, index just past the character it came from).
-    """
-    for index in range(start, len(text)):
-        for char in unicodedata.normalize("NFKD", text[index]).casefold():
-            if char in _TAG_STOPS or (
-                    char.isalnum() and char not in _INVISIBLE_LETTERS):
-                yield char, index + 1
-
-
-def _reads_as(letters: str, name: str) -> bool:
-    """Whether letters could be taken for the start of name: each is the
-    name's own, or not an ASCII letter and so possibly standing in for it.
-
-    Args:
-        letters: Letters from _tag_letters.
-        name: The tag name, without underscores.
-
-    Returns:
-        True when no letter rules it out.
-    """
-    return len(letters) <= len(name) and all(
-        a == b or (a.isalnum() and not (a.isascii() and a.isalpha()))
-        for a, b in zip(letters, name))
-
-
-def _escape_block_tags(text: str, tag: str, whole_name: bool = False) -> str:
-    """Rewrite every opening or closing `tag`, look-alikes included, so it
-    can no longer be read as the edge of the block.
-
-    A backslash goes after the bracket and every original character stays:
-    the text is content the model must still tailor against or check, and
-    deleting it would silently drop evidence.
-
-    Args:
-        text: The text to place in, or next to, the block.
-        tag: The block's tag name, without brackets.
-        whole_name: For the seeker's own CV. Leave a longer name that
-            only starts with ours alone (<JobPostingCard/> is not our tag),
-            and one written mostly in another script.
-
-    Returns:
-        The text with each tag escaped in place.
-    """
-    name = tag.replace("_", "")
-
-    def escape(match) -> str:
-        read = list(islice(_tag_letters(text, match.end()), len(name)))
-        letters = "".join(letter for letter, _ in read)
-        if len(letters) < len(name) or not _reads_as(letters, name):
-            return match.group(0)
-        if whole_name:
-            end = read[-1][1]
-            same = sum(a == b for a, b in zip(letters, name))
-            if (same * 2 <= len(name) or
-                    re.match(r"[^\W_]|[_-]\w", text[end:end + 2])):
-                return match.group(0)
-        return match.group(0) + "\\"
-
-    return _TAG_OPENER.sub(escape, text)
-
-
-def _trim_cut_tag(text: str, tag: str) -> str:
-    """Drop the piece of a `tag` that a cut left at the end of the text.
-
-    Trimming one piece can expose another behind it ('</job_post</job'), so
-    this walks back until the tail is clean.
-
-    Args:
-        text: Text that was just cut.
-        tag: The block's tag name, without brackets.
-
-    Returns:
-        The text without its partial trailing tag.
-    """
-    name = tag.replace("_", "")
-    end = len(text)
-    for match in reversed(list(_TAG_OPENER.finditer(text))):
-        piece = "".join(letter for letter, _ in islice(
-            _tag_letters(text[:end], match.end()), len(name) + 1))
-        if not _reads_as(piece, name):
-            break
-        end = match.start()
-    return text[:end]
-
-
-def _untrusted_block_content(text: str, limit: Optional[int],
-                             tag: str) -> str:
-    """Prepare untrusted text to sit inside (or, for a correction, beside)
-    the `tag` block: cut it, then escape it.
-
-    Only a real cut trims the tail. Text that merely ENDS in '<' keeps its
-    last characters — the judge must see at least what the generator saw.
-
-    Args:
-        text: The untrusted text.
-        limit: Most characters to keep; None means uncapped.
-        tag: The block's tag name, without brackets.
-
-    Returns:
-        The text, ready to place.
-    """
-    if limit is not None and len(text) > limit:
-        text = _trim_cut_tag(text[:limit], tag)
-    return _escape_block_tags(text, tag)
 
 
 def _posting_block(job_description: str) -> str:
@@ -252,7 +127,7 @@ def _posting_block(job_description: str) -> str:
     Returns:
         The block, tags included.
     """
-    content = _untrusted_block_content(
+    content = untrusted_block_content(
         job_description, JOB_POSTING_MAX_CHARS, JOB_POSTING_TAG)
     return f"<{JOB_POSTING_TAG}>\n{content}\n</{JOB_POSTING_TAG}>"
 
@@ -267,7 +142,7 @@ def _tailored_document_block(tailored_text: str) -> str:
     Returns:
         The block, tags included.
     """
-    content = _untrusted_block_content(
+    content = untrusted_block_content(
         tailored_text, None, TAILORED_DOCUMENT_TAG)
     return f"<{TAILORED_DOCUMENT_TAG}>\n{content}\n</{TAILORED_DOCUMENT_TAG}>"
 
@@ -705,10 +580,10 @@ Evaluate this job for me and respond with ONLY valid JSON in the required format
         # the posting block is the only one in the message.
         user_message = f"""
 ## My Profile & Preferences
-{_escape_block_tags(profile_context, JOB_POSTING_TAG)}
+{escape_block_tags(profile_context, JOB_POSTING_TAG)}
 
 ## My CV (source of truth — every fact must come from here)
-{_escape_block_tags(cv_text[:CV_GUARD_CHARS], JOB_POSTING_TAG, whole_name=True)}
+{escape_block_tags(cv_text[:CV_GUARD_CHARS], JOB_POSTING_TAG, whole_name=True)}
 
 ## The Job I Approved
 {_posting_block(job_description)}
@@ -722,9 +597,18 @@ Prepare my tailored application package.
             # carry posting text — so its delimiters are escaped too. It
             # sits after the closing tag (system feedback), and a quoted
             # '</job_posting>' must not forge a second one.
-            escaped_correction = _untrusted_block_content(
+            escaped_correction = untrusted_block_content(
                 correction, None, JOB_POSTING_TAG)
             user_message += f"\n\n--- CORRECTION ---\n{escaped_correction}"
+
+        # The backslashes just added are not CV text. The prompt says so, but
+        # the documents go to an employer, so they are taken back out of the
+        # reply here — of the raw reply first, where one left unescaped is
+        # not valid JSON. A source that has that very spelling keeps it.
+        own = [(profile_context, False), (cv_text[:CV_GUARD_CHARS], True)]
+        added = [pattern for text, whole in own
+                 for pattern in added_escapes(text, JOB_POSTING_TAG, whole)
+                 if not any(pattern.search(source) for source, _ in own)]
 
         def ask():
             # 2026-10-16: an empty reply is a format failure like any
@@ -739,7 +623,7 @@ Prepare my tailored application package.
                                       max_tokens=settings.TAILOR_MAX_TOKENS)
             except AIEmptyResponseError:
                 return ""
-            return text
+            return remove_added_escapes(text, added, raw_json=True)
 
         raw = ask()
         parsed = self._parse_json(raw)
@@ -791,8 +675,9 @@ Prepare my tailored application package.
             parsed = self._parse_json(raw)
 
         return {
-            "cover_letter": parsed["cover_letter"],
-            "tailored_cv": parsed["tailored_cv"],
+            "cover_letter": remove_added_escapes(parsed["cover_letter"],
+                                                 added),
+            "tailored_cv": remove_added_escapes(parsed["tailored_cv"], added),
             "changes_summary": parsed.get("changes_summary", []),
         }
 
@@ -1198,7 +1083,7 @@ An empty list means the document is faithful."""
         # escaped as well: there is exactly one block in the message.
         user_message = (
             f"## SOURCE OF TRUTH\n"
-            f"{_escape_block_tags(source_of_truth, TAILORED_DOCUMENT_TAG)}\n\n"
+            f"{escape_block_tags(source_of_truth, TAILORED_DOCUMENT_TAG)}\n\n"
             f"## TAILORED DOCUMENT\n{_tailored_document_block(tailored_text)}\n\n"
             "List every unsupported claim."
         )

@@ -629,7 +629,14 @@ def split_tiers(findings: List[Claim]):
 
 def claim_text(claim) -> str:
     """The claim as a person reads it. Only metrics pack 'value|number'; a
-    judge claim is free text and may carry a bar of its own."""
+    judge claim is free text and may carry a bar of its own.
+
+    Args:
+        claim: The claim to show.
+
+    Returns:
+        Its text, without a metric's packed number.
+    """
     value = str(claim.value)
     return value.split("|")[0] if claim.kind == "metric" else value
 

@@ -16,7 +16,6 @@ row was overwritten and the old file orphaned on disk, surviving erasure.
 """
 
 import hashlib
-import json
 import logging
 import os
 import uuid
@@ -103,10 +102,21 @@ def confirmed_facts_block(lines) -> str:
 
     Each fact is one quoted line (WO-19 A): a confirmed claim began as
     tailored text, so it can carry posting text, and a line break in it
-    would forge a heading in the source of truth. The matcher never sees
-    this block."""
+    would forge a heading in the source of truth. Inner double quotes become
+    single ones rather than being escaped: the tailor copies facts into
+    documents an employer reads, and a backslash must not go along. The
+    matcher never sees this block.
+
+    Args:
+        lines: The confirmed facts, or None.
+
+    Returns:
+        The block with a leading newline, or ''.
+    """
     items = [" ".join(str(line).split()) for line in (lines or [])]
-    items = [json.dumps(i, ensure_ascii=False) for i in items if i]
+    # A backslash at the end would read as escaping the closing quote.
+    items = [item.replace('"', "'").rstrip("\\ ") for item in items]
+    items = [f'"{item}"' for item in items if item]
     if not items:
         return ""
     return "\n" + CONFIRMED_FACTS_HEADER + "\n" + "\n".join(

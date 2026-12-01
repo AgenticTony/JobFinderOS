@@ -47,7 +47,13 @@ Branch `feat/wo19a-tailor-judge-trust-boundary`; replaces draft PR #188.
 
 - The posting travels in one `<job_posting>` block and the judged document
   in one `<tailored_document>` block. A tag carried by any text in those
-  messages is escaped in place, never deleted.
+  messages, look-alikes included, is escaped in place, never deleted. This
+  is a filter, not a proof: no list of look-alikes is complete, and the
+  prompts' rules are the other half of the boundary. At the
+  posting cap a broken tag costs at most 32 characters; a longer one is
+  escaped.
+- The backslashes added to the seeker's CV and profile are taken back out of
+  the tailor's two documents, whatever case the model copies the tag in.
 - The tailor prompt states the boundary rules (`TAILORING_PROMPT_MAJOR` t3,
   `TAILOR_INPUT_COMPOSITION_VERSION` 3 → 4, pin `t3-3f11abd6`). The
   correction loop puts each claim it names in double quotes.
@@ -56,7 +62,8 @@ Branch `feat/wo19a-tailor-judge-trust-boundary`; replaces draft PR #188.
   about the person.
 - A judge claim is free text and is shown, stored and corrected whole; only
   Layer A's metrics pack `value|number`.
-- Confirmed facts are quoted, one line each, in both prompts. The matcher
+- Confirmed facts are quoted, one line each, in both prompts (inner double
+  quotes become single, so no backslash is added). The matcher
   opts out of that block, so scoring is unaffected.
 - The tailor may use the language the posting asks applicants to use (a
   working language only). It does not quote a reference number the posting
@@ -67,7 +74,10 @@ Branch `feat/wo19a-tailor-judge-trust-boundary`; replaces draft PR #188.
 - **Owed after merge (paid):** RUN_FABRICATION t2 vs t3, and one run of the
   AC-1 fixture on the production provider. RUN_FABRICATION's rate
   keeps t2's formula (Layer A or the fixed judge), so it is the line to
-  compare. The production judge is reported on its own line.
+  compare. The production judge is reported on its own line. Since part A a
+  document with no readable fixed-judge verdict is left out of the rate and
+  fails the run; in the t2 runs an unreadable reply counted as clean, so t2's
+  recorded rate may be too low.
 
 ## Execution record — part B (2026-09-15, session 1)
 
