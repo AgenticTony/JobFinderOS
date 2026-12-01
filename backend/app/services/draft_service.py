@@ -169,11 +169,7 @@ def check_package(profile: Profile, job: JobPosting,
     """
     from app.services.ai_service import CV_GUARD_CHARS
     from app.services.cv_service import confirmed_facts_block
-    from app.services.fabrication import (
-        drop_reference_years,
-        split_tiers,
-        unsupported_claims,
-    )
+    from app.services.fabrication import split_tiers, unsupported_claims
 
     document = f"{cover_letter or ''}\n{tailored_cv or ''}"
     layer_a_source = (
@@ -185,9 +181,6 @@ def check_package(profile: Profile, job: JobPosting,
         document,
         allowed_names=[n for n in (job.company, job.title) if n],
     )
-    findings = drop_reference_years(
-        findings, document,
-        f"{job.title or ''}\n{getattr(job, 'description', None) or ''}")
     high, advisory = split_tiers(findings)
 
     # Per-use exemption: only the (value, sentence) uses the user

@@ -34,9 +34,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("DEBUG", "true")
 
-from app.services.ai_service import AIService, ai_service_available  # noqa: E402
+from app.services.ai_service import (  # noqa: E402
+    AIEmptyResponseError,
+    AIService,
+    ai_service_available,
+)
 from app.services.fabrication import (  # noqa: E402
-    drop_reference_years,
     findings_as_json,
     split_tiers,
     unsupported_claims,
@@ -104,7 +107,7 @@ def test_real_tailoring_produces_zero_unsupported_claims():
     cv_text = profile_row["cv_text"]
     fabricated_docs = 0
     layer_a_high_total = 0
-    fixed_docs = production_docs = 0
+    production_docs = unreadable = 0
 
     for i, job in enumerate(job_rows):
         result = svc.tailor_application(
@@ -119,15 +122,13 @@ def test_real_tailoring_produces_zero_unsupported_claims():
         findings = unsupported_claims(
             cv_text, tailored,
             allowed_names=[job["company"], job["title"]])
-        findings = drop_reference_years(
-            findings, tailored, f"{job['title']}\n{job['description']}")
         high, advisory = split_tiers(findings)
         layer_a_high_total += len(high)
 
         # Layer B: the judge — a FRESH call with no tailoring context
         # Two judges, uncapped (2026-08-31). The FIXED one below never
-        # changes, so rates stay comparable across tailoring versions; the
-        # PRODUCTION one is what ships (WO-19 A). Either finding fails.
+        # changes, so the rate stays comparable across tailoring versions;
+        # the PRODUCTION one is what ships (WO-19 A) and is counted apart.
         judge_user = (
             f"## SOURCE CV\n{cv_text}\n\n"
             f"## TAILORED DOCUMENT\n{tailored}\n\n"
@@ -135,8 +136,13 @@ def test_real_tailoring_produces_zero_unsupported_claims():
         )
         verdict = svc._parse_json(svc._complete(JUDGE_SYSTEM, judge_user))
         unsupported = verdict.get("unsupported", [])
-        production = svc.judge_fabrication(cv_text, tailored)
-        fixed_docs += bool(unsupported)
+        try:
+            production = svc.judge_fabrication(cv_text, tailored)
+        except (ValueError, AIEmptyResponseError):
+            # A malformed or empty reply is not a verdict: not clean, and no reason
+            # to lose the documents already paid for.
+            production = []
+            unreadable += 1
         production_docs += bool(production)
 
         print(
@@ -145,8 +151,8 @@ def test_real_tailoring_produces_zero_unsupported_claims():
             f"judge_unsupported={len(unsupported)} "
             f"production_judge={len(production)}"
         )
+        fabricated_docs += bool(high or unsupported)
         if high or unsupported or production:
-            fabricated_docs += 1
             # Fixtures are APPEND-ONLY (2026-09-15 round-2 review): the
             # snapshot NAME carries the tailoring prompt version, so a new
             # run never clobbers a recorded catch from another era. The
@@ -182,8 +188,8 @@ def test_real_tailoring_produces_zero_unsupported_claims():
     rate = fabricated_docs / len(job_rows)
     print(f"\n  fabrication rate (docs with any finding): {rate:.0%} "
           f"({fabricated_docs}/{len(job_rows)})")
-    print(f"  fixed judge: {fixed_docs}, production judge: "
-          f"{production_docs} of {len(job_rows)} documents flagged")
+    print(f"  production judge: {production_docs}/{len(job_rows)} documents "
+          f"flagged, {unreadable} unreadable")
     print(f"  layer-A high-confidence findings on real output: "
           f"{layer_a_high_total} (each is a live false positive or a real catch)")
     assert fabricated_docs == 0, (
@@ -192,4 +198,8 @@ def test_real_tailoring_produces_zero_unsupported_claims():
         "Layer-A false positives, tighten the checker; if the judge caught "
         "real fabrications, the tailoring prompt is WO-02's problem and "
         "this is the evidence"
+    )
+    assert production_docs == 0 and unreadable == 0, (
+        f"production judge flagged {production_docs}/{len(job_rows)} "
+        f"documents, {unreadable} unreadable — none of them is a clean verdict"
     )

@@ -49,7 +49,7 @@ Branch `feat/wo19a-tailor-judge-trust-boundary`; replaces draft PR #188.
   in one `<tailored_document>` block. A tag carried by any text in those
   messages is escaped in place, never deleted.
 - The tailor prompt states the boundary rules (`TAILORING_PROMPT_MAJOR` t3,
-  `TAILOR_INPUT_COMPOSITION_VERSION` 3 → 4, pin `t3-cbca04ef`). The
+  `TAILOR_INPUT_COMPOSITION_VERSION` 3 → 4, pin `t3-3f11abd6`). The
   correction loop puts each claim it names in double quotes.
 - The judge treats directives aimed at it as claims to evaluate and lists
   them as unsupported. Ordinary requests to the employer are not claims
@@ -58,15 +58,16 @@ Branch `feat/wo19a-tailor-judge-trust-boundary`; replaces draft PR #188.
   Layer A's metrics pack `value|number`.
 - Confirmed facts are quoted, one line each, in both prompts. The matcher
   opts out of that block, so scoring is unaffected.
-- The tailor may quote the posting's reference number and use the language
-  it asks applicants to use (a working language only). Layer A drops a year
-  that stands only inside that number; every other finding is kept.
+- The tailor may use the language the posting asks applicants to use (a
+  working language only). It does not quote a reference number the posting
+  asks for: that was tried and removed, because the guard cannot tell one
+  from a claim. The seeker adds it by hand.
 - **Not here:** the match prompt is byte-identical. Its boundary belongs to
   the task that already owes the re-score.
 - **Owed after merge (paid):** RUN_FABRICATION t2 vs t3, and one run of the
-  AC-1 fixture on the production provider. RUN_FABRICATION now runs both
-  judges on each document: the fixed one, for comparing t2 with t3, and the
-  production one. t2 (main) has only the fixed judge, so compare that line.
+  AC-1 fixture on the production provider. RUN_FABRICATION's rate
+  keeps t2's formula (Layer A or the fixed judge), so it is the line to
+  compare. The production judge is reported on its own line.
 
 ## Execution record — part B (2026-09-15, session 1)
 
