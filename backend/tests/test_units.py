@@ -5130,7 +5130,7 @@ class TestTailorPromptLanguageRule:
 #: If the prompt text changes, AIService.tailoring_prompt_version()
 #: changes and the pinned test fails — bump DELIBERATELY and re-run
 #: RUN_FABRICATION before/after (WO-02).
-TAILORED_PROMPT_VERSION = "t3-3f11abd6"  # WO-19 A: t3 trust boundary, input-composition v4
+TAILORED_PROMPT_VERSION = "t4-92da8e21"  # WO-19 D: t4, boundary minus the copied-backslash sentence, input-composition v4
 
 
 class TestTailorPromptCraft:

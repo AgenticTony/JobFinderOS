@@ -1,6 +1,6 @@
 # WO-19 — Honest gates II: work rights, language requirements, posting trust boundary
 
-> Priority: P1 · Depends on: none · Status: **part B executed 2026-09-15** and **part A 2026-12-01** (see execution records below; the paid checks for A are still owed); part C (language-requirement flag) designed, not started
+> Priority: P1 · Depends on: none · Status: **part B executed 2026-09-15**, **part A 2026-12-01** and **part D 2026-12-02** (see execution records below; the paid checks for A are still owed); part C (language-requirement flag) designed, not started
 > Origin: 2026-09-08 competitive review of `MadsLorentzen/ai-job-search`
 > (the only production-grade repo surveyed across three; see session
 > notes). Its evaluation framework ships three protections we lack.
@@ -78,6 +78,44 @@ Branch `feat/wo19a-tailor-judge-trust-boundary`; replaces draft PR #188.
   document with no readable fixed-judge verdict is left out of the rate and
   fails the run; in the t2 runs an unreadable reply counted as clean, so t2's
   recorded rate may be too low.
+
+## Execution record — part D (2026-12-02)
+
+Branch `factory/wo19d-tailor-json-escape-repair-*`. A stray backslash
+that makes an invalid JSON escape never costs a draft.
+
+- The trigger: part A's boundary adds backslashes of its own
+  (`<\/job_posting>`, `<\JobPosting>` for a look-alike in the CV), and
+  GLM sometimes copies one into ordinary prose (`\_`, `\'`, `\&`), which
+  `json.loads` rejects as `Invalid \escape` — a reply whose every
+  character the seeker wrote was present died as a format failure.
+- The fix is one place, `AIService._parse_json`, so every caller gets it
+  (match, tailor, judge, extract, suggest). A parse that fails with an
+  error naming an invalid escape (`Invalid \escape`,
+  `Invalid \uXXXX escape`) is retried ONCE on a repaired copy: one
+  left-to-right scan where a backslash that starts a valid JSON escape
+  consumes that whole escape and any other backslash is dropped, the
+  character after it kept. Both parses `_parse_json` makes get it — the
+  whole reply and the outermost-braces fallback, which still extracts
+  its braces from the ORIGINAL text and repairs that extract once.
+  Every other error class (missing delimiter, unterminated string)
+  behaves exactly as before: `{}`, the judge's fail-closed raise.
+- Each repair logs one warning with structure only: how many backslashes
+  went and the distinct characters that followed them as code points
+  (`U+0027 U+005F`) — never the surrounding text (the repo's privacy
+  rule).
+- The tailor prompt no longer carries "In the CV and profile such a
+  backslash was added too: leave it out when you reproduce that text."
+  — the code-side repair and `remove_added_escapes` (which still runs on
+  the raw reply before the parse, the part A order) make the instruction
+  redundant. That is a meaning change under the bump rule:
+  **`TAILORING_PROMPT_MAJOR` t3 → t4** (pin `t4-92da8e21`);
+  `TAILOR_INPUT_COMPOSITION_VERSION` stays 4 and the match prompt and
+  its calibration are untouched.
+- **Known limit, not repaired:** a stray backslash directly before the
+  closing double quote of a string (`\"` where the quote should end it)
+  turns the failure into an unterminated string — another error class —
+  and still fails as before.
 
 ## Execution record — part B (2026-09-15, session 1)
 
