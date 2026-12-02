@@ -572,10 +572,13 @@ def test_lookalikes_in_trusted_text_are_escaped(monkeypatch, tag):
 
 def test_added_backslash_is_not_copied_into_the_cv(monkeypatch):
     """A CV may name schema.org's own <JobPosting>; it is our tag's twin and
-    stays escaped, so the prompt says the backslash is not CV text."""
+    stays escaped. WO-19 part D: the prompt no longer tells the model to
+    leave that backslash out — _parse_json repairs a stray escape in the
+    reply and remove_added_escapes takes our own backslash back out, so
+    the instruction (and its cost in prompt trust) is gone."""
     system = _one_line(_capture_tailor(monkeypatch, "posting")[0])
     assert ("In the CV and profile such a backslash was added too: leave it "
-            "out when you reproduce that text") in system
+            "out when you reproduce that text") not in system
 
 
 def test_judge_lists_directives_aimed_at_it(monkeypatch):
@@ -1354,9 +1357,9 @@ def test_ac_4(monkeypatch):
 def test_ac_5(monkeypatch):
     """The tailoring version moves deliberately; the matching prompt does
     not move at all."""
-    assert AIService.TAILORING_PROMPT_MAJOR == "t3"
+    assert AIService.TAILORING_PROMPT_MAJOR == "t4"
     assert AIService.TAILOR_INPUT_COMPOSITION_VERSION == 4
-    assert AIService.tailoring_prompt_version().startswith("t3-")
+    assert AIService.tailoring_prompt_version().startswith("t4-")
 
     # The pin in tests/test_units.py tracks the new version (its own pinned
     # test asserts equality; this asserts the pin was actually moved).
