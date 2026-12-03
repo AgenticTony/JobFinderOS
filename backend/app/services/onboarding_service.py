@@ -25,6 +25,7 @@ the REST surface is the stable contract (resend.com/docs).
 """
 
 import logging
+import re
 
 import httpx
 
@@ -33,6 +34,77 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 API = "https://api.resend.com"
+
+
+# ---------------------------------------------------------------------------
+# Log redaction — this service is the ONLY thing that knows the user's
+# address is talking to Resend's Contacts API, whose REST surface puts the
+# ADDRESS IN THE URL itself:
+#
+#     DELETE https://api.resend.com/contacts/{email}
+#     GET    https://api.resend.com/contacts?email={email}
+#
+# httpx logs one INFO line per request, so without this the address lands
+# in the application log on every contact call — including the call GDPR
+# erasure makes to remove the contact. The record itself is worth keeping
+# (it is how a Resend hiccup is correlated in time), so it is REWRITTEN,
+# never suppressed: a logging.Filter on the httpx logger masks the address
+# before any handler formats the record. Scope is deliberately narrow —
+# only Resend contacts URLs are touched, so no other request line and no
+# other logger's record is altered.
+# ---------------------------------------------------------------------------
+_RESEND_LOG_MASK = "[redacted-address]"
+# The two URL shapes the Contacts API puts an address in. httpx renders a
+# query-string address PERCENT-ENCODED (?email=a%40b.com), so the marker
+# checked for is "@" OR "%40" — matching on a bare email pattern missed
+# the encoded form.
+_CONTACTS_URL_IN_LOG = re.compile(
+    r"(?P<base>https?://api\.resend\.com/contacts)"
+    r"(?:/(?P<path>[^\s?\"']*)|\?email=(?P<query>[^\s\"'&]*))"
+)
+
+
+def _mask_contacts_url(match: "re.Match[str]") -> str:
+    value = match.group("path")
+    separator = "/"
+    if value is None:
+        value = match.group("query")
+        separator = "?email="
+    if not (value and ("@" in value or "%40" in value)):
+        # Not an address (e.g. PATCH /contacts/{contact_id}) — leave it.
+        return match.group(0)
+    return f"{match.group('base')}{separator}{_RESEND_LOG_MASK}"
+
+
+def _redact_resend_contact_addresses(text: str) -> str:
+    """Mask the address, but only inside a Resend contacts URL."""
+    return _CONTACTS_URL_IN_LOG.sub(_mask_contacts_url, text)
+
+
+class _ResendAddressRedaction(logging.Filter):
+    """httpx request records: keep them, mask the address in them."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001 — a malformed record still passes
+            return True
+        redacted = _redact_resend_contact_addresses(message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+        return True  # never suppress a record
+
+
+def _install_request_log_redaction() -> None:
+    """Idempotent: the filter is attached to the logger httpx emits on."""
+    httpx_logger = logging.getLogger("httpx")
+    if not any(
+        isinstance(f, _ResendAddressRedaction) for f in httpx_logger.filters
+    ):
+        httpx_logger.addFilter(_ResendAddressRedaction())
+
+
 # One event per language series: the English automation listens for
 # user.created, the Swedish one for user.created-sv. notify_signup
 # picks by the signup browser Accept-Language header (owner decision
@@ -101,12 +173,14 @@ def notify_signup(
         # already-existing contact).
         contact_ok = resp.status_code in (200, 201)
         if not contact_ok:
+            # Operation + status ONLY: these functions receive the address,
+            # and Resend's error bodies echo it — an identifier or a
+            # resp.text excerpt here would put it in the log.
             logger.warning(
-                "onboarding: contact create for %s -> %s %s",
-                email, resp.status_code, resp.text[:120],
+                "onboarding: contact create failed -> HTTP %s", resp.status_code
             )
     except Exception:  # noqa: BLE001 — best-effort by contract
-        logger.exception("onboarding: contact create failed for %s", email)
+        logger.exception("onboarding: contact create failed")
 
     event = (
         ONBOARDING_EVENT_SV if _is_swedish(accept_language) else ONBOARDING_EVENT
@@ -121,12 +195,11 @@ def notify_signup(
         if resp.status_code in (200, 201, 202):
             return True
         logger.warning(
-            "onboarding: event fire for %s -> %s %s",
-            email, resp.status_code, resp.text[:120],
+            "onboarding: event fire failed -> HTTP %s", resp.status_code
         )
         return False
     except Exception:  # noqa: BLE001
-        logger.exception("onboarding: event fire failed for %s", email)
+        logger.exception("onboarding: event fire failed")
         return False
 
 
@@ -156,16 +229,13 @@ def update_contact_first_name(user_email: str, first_name: str) -> bool:
         )
         if lookup.status_code != 200:
             logger.warning(
-                "onboarding: contact lookup for %s -> %s %s",
-                email, lookup.status_code, lookup.text[:120],
+                "onboarding: contact lookup failed -> HTTP %s", lookup.status_code
             )
             return False
         found = ((lookup.json() or {}).get("data") or [None])[0]
         contact_id = (found or {}).get("id")
         if not contact_id:
-            logger.info(
-                "onboarding: no Resend contact for %s — name sync skipped", email,
-            )
+            logger.info("onboarding: no Resend contact — name sync skipped")
             return False
         resp = httpx.patch(
             f"{API}/contacts/{contact_id}",
@@ -176,12 +246,11 @@ def update_contact_first_name(user_email: str, first_name: str) -> bool:
         if resp.status_code == 200:
             return True
         logger.warning(
-            "onboarding: contact name sync for %s -> %s %s",
-            email, resp.status_code, resp.text[:120],
+            "onboarding: contact name sync failed -> HTTP %s", resp.status_code
         )
         return False
     except Exception:  # noqa: BLE001 — never fail a CV upload over this
-        logger.exception("onboarding: contact name sync failed for %s", email)
+        logger.exception("onboarding: contact name sync failed")
         return False
 
 
@@ -208,10 +277,15 @@ def remove_contact(user_email: str) -> bool:
         if resp.status_code in (200, 204, 404):
             return True
         logger.warning(
-            "onboarding: contact delete for %s -> %s %s",
-            email, resp.status_code, resp.text[:120],
+            "onboarding: contact delete failed -> HTTP %s", resp.status_code
         )
         return False
     except Exception:  # noqa: BLE001 — erasure must complete regardless
-        logger.exception("onboarding: contact delete failed for %s", email)
+        logger.exception("onboarding: contact delete failed")
         return False
+
+
+# Attached at import: the redaction has to be in place before the first
+# Resend contact call this module makes (signup, name sync or the erasure
+# cleanup) emits its httpx request record.
+_install_request_log_redaction()

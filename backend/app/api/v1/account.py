@@ -29,7 +29,9 @@ async def delete_account(
     db: Session = Depends(get_db), user: User = Depends(get_authenticated_user)
 ):
     """Erase the account and every personal row: the Supabase identity,
-    profile (+CV file), matches, drafts, applications, then the user row.
+    profile (+CV file), matches, drafts, applications, then the user row —
+    plus outcome_proposals, gmail_scan_state, feedback, ai_usage and
+    ai_jobs, every table that points at the person.
     Job postings are shared scraped data and stay. Composio connections
     are keyed by user id and become orphaned on Composio's side —
     teardown lands with the Composio send-path work (noted, not silently
@@ -70,10 +72,10 @@ async def delete_account(
         # never do, personal rows outlive their identity with no signal.
         # Loud, always: logger.critical + Sentry (when configured).
         logger.critical(
-            "GDPR erasure INCOMPLETE for %s (%s): Supabase identity deleted, "
+            "GDPR erasure INCOMPLETE for user=%s: Supabase identity deleted, "
             "local cascade failed — user can retry; operator must verify "
             "convergence if they do not",
-            uid, user_email, exc_info=True,
+            uid, exc_info=True,
         )
         try:
             import sentry_sdk
@@ -122,13 +124,40 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
     # so deleting parents first raises IntegrityError -> 500 -> rollback
     # that keeps EVERY personal row. Children first, always:
     # applications -> drafts -> matches -> profiles -> user.
+    # Erasure-completeness round: three more tables point at the person —
+    # outcome_proposals (application_id is NOT NULL with no ON DELETE
+    # action, so it must die BEFORE applications), gmail_scan_state and
+    # feedback (user_id only). Same commit, same retry-safe window.
     # WO-31: queued AI work dies first — the users row is TOMBSTONED, not
     # deleted, so the FK's ON DELETE CASCADE never fires. A suggest
     # result is CV-derived; an in-flight job's result is dropped by its
     # handler (draft/user gone), never written.
-    from app.models import AIJob
+    from app.models import AIJob, Feedback, GmailScanState, OutcomeProposal
 
     db.query(AIJob).filter(AIJob.user_id == uid).delete(synchronize_session=False)
+
+    # The follow-up cycle (applications.draft_id ->
+    # application_drafts.follow_up_application_id -> applications,
+    # models/draft.py) is broken HERE, before applications go: the FK is
+    # nullable, so nulling the user's drafts' back-pointers inside this
+    # same commit lets both tables delete children-first without a schema
+    # change. A user holding a follow-up draft otherwise fails on
+    # Postgres AFTER the identity is already gone.
+    db.query(ApplicationDraft).filter(ApplicationDraft.user_id == uid).update(
+        {ApplicationDraft.follow_up_application_id: None},
+        synchronize_session=False,
+    )
+    outcome_proposals = (
+        db.query(OutcomeProposal)
+        .filter(OutcomeProposal.user_id == uid)
+        .delete(synchronize_session=False)
+    )
+    scan_states = db.query(GmailScanState).filter(
+        GmailScanState.user_id == uid
+    ).delete(synchronize_session=False)
+    feedback = db.query(Feedback).filter(Feedback.user_id == uid).delete(
+        synchronize_session=False
+    )
     applications = db.query(Application).filter(Application.user_id == uid).delete()
     drafts = db.query(ApplicationDraft).filter(ApplicationDraft.user_id == uid).delete()
     matches = db.query(MatchResult).filter(MatchResult.user_id == uid).delete()
@@ -210,17 +239,23 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
 
         onboarding_service.remove_contact(user_email)
     except Exception:  # noqa: BLE001 — never block erasure over email
-        logger.exception("onboarding: contact cleanup failed for %s", user_email)
+        logger.exception("onboarding: contact cleanup failed for user=%s", uid)
+    # The USER ID names the account in every erasure record — never the
+    # email address (the id is what an operator joins on anyway, and the
+    # address is the personal data being erased).
     logger.info(
-        "GDPR erasure: user=%s (%s) — %d matches, %d drafts, %d applications, "
-        "%d profiles, %d ai_usage rows, %d CV file(s)",
+        "GDPR erasure: user=%s — %d matches, %d drafts, %d applications, "
+        "%d profiles, %d ai_usage rows, %d outcome_proposals, %d feedback, "
+        "%d gmail_scan_state, %d CV file(s)",
         uid,
-        user_email,
         matches,
         drafts,
         applications,
         profiles,
         ai_usage,
+        outcome_proposals,
+        feedback,
+        scan_states,
         deleted_files,
     )
 

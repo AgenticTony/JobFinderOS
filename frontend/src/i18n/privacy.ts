@@ -75,6 +75,7 @@ export const privacyEn = {
             "**Your CV** — the file you upload (PDF or Word), and the text the system extracts from it.",
             "**Your profile** — the setup you choose (country, region, towns, languages, job titles) plus the name, email and phone the AI reads out of your CV, which you can correct.",
             "**Matches, drafts and applications** — the scores and decisions on jobs we show you, the tailored CV and cover letter drafted for each, and a record of applications you approved and sent.",
+            "**Your feedback and Gmail reply detection** — your feedback messages (the one box on the Beta feedback page, linked to your account so the owner can follow up) and your Gmail reply-detection data (the outcome spotted when an employer replies, kept with a reference to that message — sender, subject and arrival time — and never the message body).",
             "**Site analytics** — Google Analytics cookies measuring which pages and features are used, so we can see what to improve. Analytics loads only after you accept it in the consent banner — decline and no analytics script runs at all. Google processes this measurement data, which can involve transfers outside the EU.",
           ],
         },
@@ -201,7 +202,7 @@ export const privacyEn = {
           kind: "list",
           items: [
             "**Job ads** — kept only while they are plausibly still open; we do not build an archive of postings.",
-            "**Everything personal** — your account, CV, profile, matches, drafts, applications and processing logs — is kept until you delete your account. Deleting it removes all of it, permanently.",
+            "**Everything personal** — your account, CV, profile, matches, drafts, applications, processing logs, your feedback messages and your Gmail reply-detection data — is kept until you delete your account. Deleting it removes all of it, permanently.",
           ],
         },
       ],
@@ -219,13 +220,14 @@ export const privacyEn = {
           text: "**Export.** In **Settings → Your data** you can download what we hold about you — your account details, profile, matches, drafts (including each tailored CV and cover letter) and applications (including the subject, body and recipient address of every application you sent) — as a JSON file.",
         },
         // Erasure: DELETE /api/v1/account/delete removes applications,
-        // drafts, matches, profiles, ai_usage rows and the user, then the CV
+        // drafts, matches, profiles, outcome_proposals, gmail_scan_state,
+        // feedback, ai_usage and ai_jobs rows and the user, then the CV
         // file from storage (backend/app/api/v1/account.py). Honest limits
         // from the same file: job postings stay (shared scraped data) and
         // Composio connections "become orphaned on Composio's side".
         {
           kind: "p",
-          text: "**Erasure.** The same screen deletes your account and all personal data with it: your profile, the CV file itself, every match, draft and application, your AI usage logs, and the account. Two honest limits: job postings stay (they are shared scraped data, not personal to you), and a Composio integration you connected is left orphaned on Composio's side rather than disconnected.",
+          text: "**Erasure.** The same screen deletes your account and all personal data with it: your profile, the CV file itself, every match, draft and application, your AI usage logs, your feedback messages and your Gmail reply-detection data, and the account. Two honest limits: job postings stay (they are shared scraped data, not personal to you), and a Composio integration you connected is left orphaned on Composio's side rather than disconnected.",
         },
         {
           kind: "p",
@@ -295,6 +297,7 @@ export const privacySv: PrivacyDict = {
             "**Ditt CV** — filen du laddar upp (PDF eller Word) och texten som systemet läser ut ur den.",
             "**Din profil** — inställningarna du väljer (land, region, orter, språk, jobbtitlar) samt namnet, e-postadressen och telefonnumret som AI:n läser ut ur ditt CV, och som du kan rätta.",
             "**Matchningar, utkast och ansökningar** — poängen och besluten för jobben vi visar dig, det anpassade CV och personliga brev som skrivs för vart och ett, och en historik över ansökningar du har godkänt och skickat.",
+            "**Din feedback och Gmail-svarsdetektering** — dina feedbackmeddelanden (den enda rutan på betasidan för feedback, kopplad till ditt konto så att ägaren kan följa upp) och din data från Gmail-svarsdetekteringen (utfallet som upptäcks när en arbetsgivare svarar, sparat med en hänvisning till det meddelandet — avsändare, ämne och ankomsttid — och aldrig meddelandetexten).",
             "**Webbanalys** — Google Analytics-cookies som mäter vilka sidor och funktioner som används, så att vi ser vad som behöver förbättras. Analysen laddas först när du har godkänt den i samtyckesrutan — tackar du nej körs inget analysskript alls. Google behandlar mätdatan, vilket kan innebära överföringar utanför EU.",
           ],
         },
@@ -383,7 +386,7 @@ export const privacySv: PrivacyDict = {
           kind: "list",
           items: [
             "**Jobbannonser** — sparas bara så länge de rimligen fortfarande är öppna; vi bygger inget arkiv av annonser.",
-            "**Allt personligt** — ditt konto, CV, profil, matchningar, utkast, ansökningar och behandlingsloggar — sparas tills du raderar ditt konto. Raderingen tar bort allt, permanent.",
+            "**Allt personligt** — ditt konto, CV, profil, matchningar, utkast, ansökningar, behandlingsloggar, dina feedbackmeddelanden och din data från Gmail-svarsdetekteringen — sparas tills du raderar ditt konto. Raderingen tar bort allt, permanent.",
           ],
         },
       ],
@@ -398,7 +401,7 @@ export const privacySv: PrivacyDict = {
         },
         {
           kind: "p",
-          text: "**Radering.** På samma ställe raderar du ditt konto och all personlig data med det: din profil, själva CV-filen, varje matchning, utkast och ansökan, dina AI-användningsloggar och kontot. Två ärliga begränsningar: jobbannonser finns kvar (de är gemensam skrapad data, inte personlig för dig), och en Composio-integration som du har anslutit lämnas kvar utan ägare hos Composio i stället för att kopplas från.",
+          text: "**Radering.** På samma ställe raderar du ditt konto och all personlig data med det: din profil, själva CV-filen, varje matchning, utkast och ansökan, dina AI-användningsloggar, dina feedbackmeddelanden och din data från Gmail-svarsdetekteringen, och kontot. Två ärliga begränsningar: jobbannonser finns kvar (de är gemensam skrapad data, inte personlig för dig), och en Composio-integration som du har anslutit lämnas kvar utan ägare hos Composio i stället för att kopplas från.",
         },
         {
           kind: "p",
