@@ -263,10 +263,10 @@ export const consoleEn = {
   } as Record<string, string>,
   data: {
     title: "Your data",
-    body: "Everything we hold about you, and the controls the privacy notice promises: export a copy, or delete it all. Deletion removes your profile, the CV file itself, every match, draft and application, your AI usage logs, and your account.",
+    body: "Everything we hold about you, and the controls the privacy notice promises: export a copy, or delete it all. Deletion removes your profile, the CV file itself, every match, draft and application, your AI usage logs, your feedback messages and your Gmail reply-detection data, and your account.",
     exportFailed: (err: string) => `Couldn't export your data: ${err}`,
     deleteConfirm:
-      "Delete your account and ALL personal data?\n\nThis permanently removes your profile, the CV file itself, every match, draft and application, and your account. It cannot be undone. Export first if you want a copy.",
+      "Delete your account and ALL personal data?\n\nThis permanently removes your profile, the CV file itself, every match, draft and application, your feedback messages and your Gmail reply-detection data, and your account. It cannot be undone. Export first if you want a copy.",
     deleteFailed: (err: string) =>
       `Couldn't delete your account: ${err} — nothing was deleted.`,
     exporting: "Exporting…",
@@ -685,10 +685,10 @@ export const consoleSv: ConsoleDict = {
   },
   data: {
     title: "Din data",
-    body: "Allt vi har om dig, och verktygen som integritetsmeddelandet utlovar: exportera en kopia, eller radera allt. Radering tar bort din profil, själva CV-filen, varje matchning, utkast och ansökan, dina AI-användningsloggar och ditt konto.",
+    body: "Allt vi har om dig, och verktygen som integritetsmeddelandet utlovar: exportera en kopia, eller radera allt. Radering tar bort din profil, själva CV-filen, varje matchning, utkast och ansökan, dina AI-användningsloggar, dina feedbackmeddelanden och din data från Gmail-svarsdetekteringen, och ditt konto.",
     exportFailed: (err) => `Kunde inte exportera din data: ${err}`,
     deleteConfirm:
-      "Radera ditt konto och ALL personlig data?\n\nDet här tar permanent bort din profil, själva CV-filen, varje matchning, utkast och ansökan, och ditt konto. Det går inte att ångra. Exportera först om du vill ha en kopia.",
+      "Radera ditt konto och ALL personlig data?\n\nDet här tar permanent bort din profil, själva CV-filen, varje matchning, utkast och ansökan, dina feedbackmeddelanden och din data från Gmail-svarsdetekteringen, och ditt konto. Det går inte att ångra. Exportera först om du vill ha en kopia.",
     deleteFailed: (err) =>
       `Kunde inte radera ditt konto: ${err} — ingenting raderades.`,
     exporting: "Exporterar…",
