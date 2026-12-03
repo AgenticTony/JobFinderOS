@@ -1,7 +1,8 @@
 """Erasure completeness — deleting an account must delete every row
 that points at the person, and no log may name their email.
 
-Four contract tests (AC-1..AC-4):
+Four contract tests (AC-1..AC-4), one module-level function each so the
+node ids are exactly ...::test_ac_1 .. test_ac_4:
 
   AC-1  _erase_local_rows also takes outcome_proposals, gmail_scan_state
         and feedback, and breaks the applications/drafts follow-up cycle
@@ -201,43 +202,42 @@ def _personal_counts(db, uid):
             for model, name in PERSONAL_TABLES}
 
 
-class TestAC1ErasureTakesEveryPersonalRow:
-    def test_ac_1(self, client, db):
-        from tests.auth_helpers import auth_client
+def test_ac_1(client, db):
+    from tests.auth_helpers import auth_client
 
-        email_a, uid_a = _seed_full_chain(db, "ec1a")
-        email_b, uid_b = _seed_full_chain(db, "ec1b")
-        before_b = _personal_counts(db, uid_b)
+    email_a, uid_a = _seed_full_chain(db, "ec1a")
+    email_b, uid_b = _seed_full_chain(db, "ec1b")
+    before_b = _personal_counts(db, uid_b)
 
-        auth_client(client, email_a)
-        try:
-            with _foreign_keys_enforced_on_every_connection():
-                r = client.delete("/api/v1/account/delete")
-        except Exception as exc:  # TestClient re-raises the route's 500
-            pytest.fail(
-                f"erasure raised {exc!r} — with foreign keys enforced, a "
-                "row still pointing at applications blocks the delete "
-                "(outcome_proposals.application_id and "
-                "application_drafts.follow_up_application_id)"
-            )
-        finally:
-            client.headers.pop("Authorization", None)
-
-        assert r.status_code == 200, f"erasure returned {r.status_code}: {r.text[:300]}"
-
-        db.expire_all()
-        after_a = _personal_counts(db, uid_a)
-        assert after_a == {name: 0 for _, name in PERSONAL_TABLES}, (
-            f"rows of the erased user survived: {after_a} — every table "
-            "that points at the person must go in the same erasure commit"
+    auth_client(client, email_a)
+    try:
+        with _foreign_keys_enforced_on_every_connection():
+            r = client.delete("/api/v1/account/delete")
+    except Exception as exc:  # TestClient re-raises the route's 500
+        pytest.fail(
+            f"erasure raised {exc!r} — with foreign keys enforced, a "
+            "row still pointing at applications blocks the delete "
+            "(outcome_proposals.application_id and "
+            "application_drafts.follow_up_application_id)"
         )
-        # the tombstone itself carries no personal data and is out of scope
-        tomb = db.query(User).filter(User.id == uid_a).one()
-        assert tomb.is_active is False
+    finally:
+        client.headers.pop("Authorization", None)
 
-        assert _personal_counts(db, uid_b) == before_b, (
-            "erasing user A touched user B's rows"
-        )
+    assert r.status_code == 200, f"erasure returned {r.status_code}: {r.text[:300]}"
+
+    db.expire_all()
+    after_a = _personal_counts(db, uid_a)
+    assert after_a == {name: 0 for _, name in PERSONAL_TABLES}, (
+        f"rows of the erased user survived: {after_a} — every table "
+        "that points at the person must go in the same erasure commit"
+    )
+    # the tombstone itself carries no personal data and is out of scope
+    tomb = db.query(User).filter(User.id == uid_a).one()
+    assert tomb.is_active is False
+
+    assert _personal_counts(db, uid_b) == before_b, (
+        "erasing user A touched user B's rows"
+    )
 
 
 # --- AC-2 -----------------------------------------------------------------
@@ -275,159 +275,158 @@ def _resend_handler(mode, address, local_part):
     return handler
 
 
-class TestAC2NoLogRecordNamesTheEmailAddress:
-    def test_ac_2(self, client, monkeypatch, caplog):
-        from app.core import config as cfg
-        from app.services import onboarding_service
-        from tests.auth_helpers import auth_client, get_or_create_user
+def test_ac_2(client, monkeypatch, caplog):
+    from app.core import config as cfg
+    from app.services import onboarding_service
+    from tests.auth_helpers import auth_client, get_or_create_user
 
-        caplog.set_level(logging.DEBUG)  # every logger, everything it says
-        monkeypatch.setattr(cfg.settings, "RESEND_API_KEY", "re_test_key")
-        monkeypatch.setattr(cfg.settings, "ONBOARDING_EMAILS_ENABLED", True)
+    caplog.set_level(logging.DEBUG)  # every logger, everything it says
+    monkeypatch.setattr(cfg.settings, "RESEND_API_KEY", "re_test_key")
+    monkeypatch.setattr(cfg.settings, "ONBOARDING_EMAILS_ENABLED", True)
 
-        # One distinctive stem shared by every address this test uses: any
-        # leak of an address OR of a local part matches it.
-        stem = f"nolog-{uuid.uuid4().hex[:8]}"
+    # One distinctive stem shared by every address this test uses: any
+    # leak of an address OR of a local part matches it.
+    stem = f"nolog-{uuid.uuid4().hex[:8]}"
 
-        def install(mode, address):
-            """Wrap the four module-level httpx verbs onboarding_service
-            calls, routing each through a real httpx.Client on the mock."""
-            transport = httpx.MockTransport(
-                _resend_handler(mode, address, address.split("@")[0])
-            )
+    def install(mode, address):
+        """Wrap the four module-level httpx verbs onboarding_service
+        calls, routing each through a real httpx.Client on the mock."""
+        transport = httpx.MockTransport(
+            _resend_handler(mode, address, address.split("@")[0])
+        )
 
-            def verb(method):
-                def call(url, **kwargs):
-                    with httpx.Client(transport=transport) as real:
-                        return real.request(method, url, **kwargs)
+        def verb(method):
+            def call(url, **kwargs):
+                with httpx.Client(transport=transport) as real:
+                    return real.request(method, url, **kwargs)
 
-                return call
+            return call
 
-            for name in ("post", "get", "patch", "delete"):
-                monkeypatch.setattr(httpx, name, verb(name.upper()))
+        for name in ("post", "get", "patch", "delete"):
+            monkeypatch.setattr(httpx, name, verb(name.upper()))
 
-        def messages():
-            return [r.getMessage() for r in caplog.records]
+    def messages():
+        return [r.getMessage() for r in caplog.records]
 
-        def assert_no_address(where):
-            leaks = [
-                (r.name, r.levelname, r.getMessage())
-                for r in caplog.records
-                if stem in r.getMessage()
-            ]
-            assert not leaks, (
-                f"{where}: log records name the user's email address "
-                f"(or its local part): {leaks[:4]}"
-            )
+    def assert_no_address(where):
+        leaks = [
+            (r.name, r.levelname, r.getMessage())
+            for r in caplog.records
+            if stem in r.getMessage()
+        ]
+        assert not leaks, (
+            f"{where}: log records name the user's email address "
+            f"(or its local part): {leaks[:4]}"
+        )
 
-        def assert_resend_line_still_logged(where, method):
-            """httpx's own INFO request record must SURVIVE, masked."""
-            masked = [
-                r.getMessage() for r in caplog.records
-                if r.levelno == logging.INFO
-                and "api.resend.com/contacts" in r.getMessage()
-                and method in r.getMessage()
-            ]
-            assert masked, (
-                f"{where}: httpx's INFO request record for the Resend "
-                f"{method} contact call is missing — the address must be "
-                "masked, the record must not be dropped"
-            )
+    def assert_resend_line_still_logged(where, method):
+        """httpx's own INFO request record must SURVIVE, masked."""
+        masked = [
+            r.getMessage() for r in caplog.records
+            if r.levelno == logging.INFO
+            and "api.resend.com/contacts" in r.getMessage()
+            and method in r.getMessage()
+        ]
+        assert masked, (
+            f"{where}: httpx's INFO request record for the Resend "
+            f"{method} contact call is missing — the address must be "
+            "masked, the record must not be dropped"
+        )
 
-        def assert_unrelated_traffic_unchanged(where):
-            httpx.get(UNRELATED_URL)
-            assert any(UNRELATED_URL in m for m in messages()), (
-                f"{where}: the unrelated request to {UNRELATED_URL} was "
-                "not logged verbatim — only Resend contact URLs may be "
-                "masked"
-            )
+    def assert_unrelated_traffic_unchanged(where):
+        httpx.get(UNRELATED_URL)
+        assert any(UNRELATED_URL in m for m in messages()), (
+            f"{where}: the unrelated request to {UNRELATED_URL} was "
+            "not logged verbatim — only Resend contact URLs may be "
+            "masked"
+        )
 
-        # -- erasure: 204 reply, 500 reply, transport that raises --------
-        for mode in ("204", "500", "raise"):
-            where = f"erasure/{mode}"
-            caplog.clear()
-            address = f"{stem}-erase-{mode}@example.com"
-            install(mode, address)
-            uid = get_or_create_user(address)
-            auth_client(client, address)
-            try:
-                r = client.delete("/api/v1/account/delete")
-            finally:
-                client.headers.pop("Authorization", None)
-            assert r.status_code == 200, f"{where}: {r.status_code}: {r.text[:200]}"
-            assert_no_address(where)
-            assert any(
-                "GDPR erasure" in m and str(uid) in m for m in messages()
-            ), f"{where}: the erasure record must name the user id"
-            assert_unrelated_traffic_unchanged(where)
-            if mode != "raise":  # a raising transport never gets a response
-                assert_resend_line_still_logged(where, "DELETE")
-
-        # -- erasure whose local half fails after the identity delete ----
-        # (the existing alarm path: critical + re-raise)
-        from app.api.v1 import account as account_api
-
+    # -- erasure: 204 reply, 500 reply, transport that raises --------
+    for mode in ("204", "500", "raise"):
+        where = f"erasure/{mode}"
         caplog.clear()
-        alarm_address = f"{stem}-alarm@example.com"
-        install("204", alarm_address)
-        alarm_uid = get_or_create_user(alarm_address)
-
-        def broken_erase(db, user, uid, user_email):
-            raise RuntimeError("simulated local-cascade failure")
-
-        # NB: restore by re-setattr, never monkeypatch.undo() — undo() would
-        # also tear down the RESEND_API_KEY / ONBOARDING_EMAILS_ENABLED
-        # patches the scenarios below still need.
-        real_erase = account_api._erase_local_rows
-        monkeypatch.setattr(account_api, "_erase_local_rows", broken_erase)
-        auth_client(client, alarm_address)
+        address = f"{stem}-erase-{mode}@example.com"
+        install(mode, address)
+        uid = get_or_create_user(address)
+        auth_client(client, address)
         try:
-            with pytest.raises(RuntimeError):
-                client.delete("/api/v1/account/delete")
+            r = client.delete("/api/v1/account/delete")
         finally:
-            monkeypatch.setattr(account_api, "_erase_local_rows", real_erase)
             client.headers.pop("Authorization", None)
-        assert_no_address("erasure/alarm")
-        assert any(
-            "GDPR erasure" in m and str(alarm_uid) in m and "INCOMPLETE" in m
-            for m in messages()
-        ), "the operator alarm must name the user id"
-
-        # -- notify_signup: 500 reply and raising transport ---------------
-        for mode in ("500", "raise"):
-            where = f"notify_signup/{mode}"
-            caplog.clear()
-            address = f"{stem}-signup-{mode}@example.com"
-            install(mode, address)
-            onboarding_service.notify_signup(address, "Zoe", None)
-            assert_no_address(where)
-            assert_unrelated_traffic_unchanged(where)
-            if mode != "raise":
-                assert_resend_line_still_logged(where, "POST")
-
-        # -- update_contact_first_name: 500, raising, and no contact ------
-        for mode in ("500", "raise"):
-            where = f"name_sync/{mode}"
-            caplog.clear()
-            address = f"{stem}-sync-{mode}@example.com"
-            install(mode, address)
-            onboarding_service.update_contact_first_name(address, "Zoe")
-            assert_no_address(where)
-            assert_unrelated_traffic_unchanged(where)
-            if mode != "raise":
-                assert_resend_line_still_logged(where, "GET")
-
-        where = "name_sync/no-contact"
-        caplog.clear()
-        address = f"{stem}-sync-none@example.com"
-        install("lookup_empty", address)
-        assert onboarding_service.update_contact_first_name(address, "Zoe") is False
+        assert r.status_code == 200, f"{where}: {r.status_code}: {r.text[:200]}"
         assert_no_address(where)
         assert any(
-            "no Resend contact" in m for m in messages()
-        ), "the skip record must still be written (without the address)"
-        assert_resend_line_still_logged(where, "GET")
+            "GDPR erasure" in m and str(uid) in m for m in messages()
+        ), f"{where}: the erasure record must name the user id"
         assert_unrelated_traffic_unchanged(where)
+        if mode != "raise":  # a raising transport never gets a response
+            assert_resend_line_still_logged(where, "DELETE")
+
+    # -- erasure whose local half fails after the identity delete ----
+    # (the existing alarm path: critical + re-raise)
+    from app.api.v1 import account as account_api
+
+    caplog.clear()
+    alarm_address = f"{stem}-alarm@example.com"
+    install("204", alarm_address)
+    alarm_uid = get_or_create_user(alarm_address)
+
+    def broken_erase(db, user, uid, user_email):
+        raise RuntimeError("simulated local-cascade failure")
+
+    # NB: restore by re-setattr, never monkeypatch.undo() — undo() would
+    # also tear down the RESEND_API_KEY / ONBOARDING_EMAILS_ENABLED
+    # patches the scenarios below still need.
+    real_erase = account_api._erase_local_rows
+    monkeypatch.setattr(account_api, "_erase_local_rows", broken_erase)
+    auth_client(client, alarm_address)
+    try:
+        with pytest.raises(RuntimeError):
+            client.delete("/api/v1/account/delete")
+    finally:
+        monkeypatch.setattr(account_api, "_erase_local_rows", real_erase)
+        client.headers.pop("Authorization", None)
+    assert_no_address("erasure/alarm")
+    assert any(
+        "GDPR erasure" in m and str(alarm_uid) in m and "INCOMPLETE" in m
+        for m in messages()
+    ), "the operator alarm must name the user id"
+
+    # -- notify_signup: 500 reply and raising transport ---------------
+    for mode in ("500", "raise"):
+        where = f"notify_signup/{mode}"
+        caplog.clear()
+        address = f"{stem}-signup-{mode}@example.com"
+        install(mode, address)
+        onboarding_service.notify_signup(address, "Zoe", None)
+        assert_no_address(where)
+        assert_unrelated_traffic_unchanged(where)
+        if mode != "raise":
+            assert_resend_line_still_logged(where, "POST")
+
+    # -- update_contact_first_name: 500, raising, and no contact ------
+    for mode in ("500", "raise"):
+        where = f"name_sync/{mode}"
+        caplog.clear()
+        address = f"{stem}-sync-{mode}@example.com"
+        install(mode, address)
+        onboarding_service.update_contact_first_name(address, "Zoe")
+        assert_no_address(where)
+        assert_unrelated_traffic_unchanged(where)
+        if mode != "raise":
+            assert_resend_line_still_logged(where, "GET")
+
+    where = "name_sync/no-contact"
+    caplog.clear()
+    address = f"{stem}-sync-none@example.com"
+    install("lookup_empty", address)
+    assert onboarding_service.update_contact_first_name(address, "Zoe") is False
+    assert_no_address(where)
+    assert any(
+        "no Resend contact" in m for m in messages()
+    ), "the skip record must still be written (without the address)"
+    assert_resend_line_still_logged(where, "GET")
+    assert_unrelated_traffic_unchanged(where)
 
 
 # --- AC-3 -----------------------------------------------------------------
@@ -484,157 +483,156 @@ def _row_counts(eng):
         }
 
 
-class TestAC3ErasureDataMigration:
-    def test_ac_3(self, tmp_path):
-        from alembic.config import Config
-        from alembic.script import ScriptDirectory
-        from sqlalchemy import create_engine
-        from sqlalchemy.orm import Session
+def test_ac_3(tmp_path):
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
 
-        from alembic import command
-        from app.core.orm import Base
+    from alembic import command
+    from app.core.orm import Base
 
-        script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI)))
-        heads = script.get_heads()
-        assert len(heads) == 1, f"the revision graph has {len(heads)} heads"
-        head_path = Path(script.get_revision(heads[0]).path)
-        assert "_erasure_" in head_path.name, (
-            f"head migration is {head_path.name}, not the erasure data "
-            "migration"
+    script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI)))
+    heads = script.get_heads()
+    assert len(heads) == 1, f"the revision graph has {len(heads)} heads"
+    head_path = Path(script.get_revision(heads[0]).path)
+    assert "_erasure_" in head_path.name, (
+        f"head migration is {head_path.name}, not the erasure data "
+        "migration"
+    )
+
+    url = f"sqlite:///{tmp_path / 'erasure_migration.db'}"
+    cfg = Config(str(ALEMBIC_INI))
+    cfg.set_main_option("sqlalchemy.url", url)
+    eng = create_engine(url)
+    try:
+        # The schema of the revision the migration revises: create_all
+        # builds the metadata's shape, stamping PARENT records it as
+        # that revision (conftest.stamp_alembic_head's approach).
+        Base.metadata.create_all(eng)
+        command.stamp(cfg, ERASURE_PARENT_REVISION)
+
+        erased_uid = uuid.uuid4()
+        live_uid = uuid.uuid4()
+
+        def _footprint(session, uid, job, application, tag):
+            session.add(OutcomeProposal(
+                user_id=uid, application_id=application,
+                proposed_status="rejected", source="sweep",
+                evidence_message_id=None, reason=f"{tag} sweep",
+            ))
+            session.add(GmailScanState(user_id=uid, scan_cursor="e:1"))
+            session.add(Feedback(user_id=uid, category="idea",
+                                 message=f"{tag} message"))
+            session.add(AIUsage(user_id=uid, kind="tailor",
+                                model="glm-test", prompt_tokens=1,
+                                completion_tokens=1))
+            session.add(AIJob(user_id=uid, kind="suggest",
+                              subject_id=job, status="queued"))
+            session.add(Profile(user_id=uid, is_active=1,
+                                full_name=tag, country="SE"))
+
+        with Session(eng) as session:
+            for uid, email, active in (
+                (erased_uid, f"erased-{erased_uid}@deleted.invalid", False),
+                (live_uid, f"live-{uuid.uuid4().hex[:8]}@test.example", True),
+            ):
+                user = User(id=uid, email=email, is_active=active,
+                            hashed_password="x")
+                job = JobPosting(
+                    source="manual", source_id=f"mig-{uid.hex[:8]}",
+                    title="Dev", company="X",
+                    url=f"https://x/{uid.hex[:8]}", status="matched",
+                )
+                session.add(user)
+                session.add(job)
+                session.flush()
+                match = MatchResult(user_id=uid, job_id=job.id, score=50,
+                                    tier="good_match")
+                session.add(match)
+                session.flush()
+                application = Application(
+                    user_id=uid, job_id=job.id, match_id=match.id,
+                    method="manual", status="sent",
+                )
+                session.add(application)
+                session.flush()
+                _footprint(
+                    session, uid, job.id, application.id,
+                    "erased" if not active else "live",
+                )
+            session.commit()
+
+        schema_before = _schema_shape(eng)
+        counts_before = _row_counts(eng)
+
+        command.upgrade(cfg, "head")
+
+        schema_after = _schema_shape(eng)
+        counts_after = _row_counts(eng)
+        assert schema_after == schema_before, (
+            "the erasure migration changed the schema — it is data-only"
         )
 
-        url = f"sqlite:///{tmp_path / 'erasure_migration.db'}"
-        cfg = Config(str(ALEMBIC_INI))
-        cfg.set_main_option("sqlalchemy.url", url)
-        eng = create_engine(url)
-        try:
-            # The schema of the revision the migration revises: create_all
-            # builds the metadata's shape, stamping PARENT records it as
-            # that revision (conftest.stamp_alembic_head's approach).
-            Base.metadata.create_all(eng)
-            command.stamp(cfg, ERASURE_PARENT_REVISION)
+        with eng.connect() as conn:
+            stamped = conn.execute(
+                sa_text("SELECT version_num FROM alembic_version")
+            ).scalar()
+        assert stamped == heads[0], "database is not at the new head"
 
-            erased_uid = uuid.uuid4()
-            live_uid = uuid.uuid4()
-
-            def _footprint(session, uid, job, application, tag):
-                session.add(OutcomeProposal(
-                    user_id=uid, application_id=application,
-                    proposed_status="rejected", source="sweep",
-                    evidence_message_id=None, reason=f"{tag} sweep",
-                ))
-                session.add(GmailScanState(user_id=uid, scan_cursor="e:1"))
-                session.add(Feedback(user_id=uid, category="idea",
-                                     message=f"{tag} message"))
-                session.add(AIUsage(user_id=uid, kind="tailor",
-                                    model="glm-test", prompt_tokens=1,
-                                    completion_tokens=1))
-                session.add(AIJob(user_id=uid, kind="suggest",
-                                  subject_id=job, status="queued"))
-                session.add(Profile(user_id=uid, is_active=1,
-                                    full_name=tag, country="SE"))
-
-            with Session(eng) as session:
-                for uid, email, active in (
-                    (erased_uid, f"erased-{erased_uid}@deleted.invalid", False),
-                    (live_uid, f"live-{uuid.uuid4().hex[:8]}@test.example", True),
-                ):
-                    user = User(id=uid, email=email, is_active=active,
-                                hashed_password="x")
-                    job = JobPosting(
-                        source="manual", source_id=f"mig-{uid.hex[:8]}",
-                        title="Dev", company="X",
-                        url=f"https://x/{uid.hex[:8]}", status="matched",
-                    )
-                    session.add(user)
-                    session.add(job)
-                    session.flush()
-                    match = MatchResult(user_id=uid, job_id=job.id, score=50,
-                                        tier="good_match")
-                    session.add(match)
-                    session.flush()
-                    application = Application(
-                        user_id=uid, job_id=job.id, match_id=match.id,
-                        method="manual", status="sent",
-                    )
-                    session.add(application)
-                    session.flush()
-                    _footprint(
-                        session, uid, job.id, application.id,
-                        "erased" if not active else "live",
-                    )
-                session.commit()
-
-            schema_before = _schema_shape(eng)
-            counts_before = _row_counts(eng)
-
-            command.upgrade(cfg, "head")
-
-            schema_after = _schema_shape(eng)
-            counts_after = _row_counts(eng)
-            assert schema_after == schema_before, (
-                "the erasure migration changed the schema — it is data-only"
-            )
-
-            with eng.connect() as conn:
-                stamped = conn.execute(
-                    sa_text("SELECT version_num FROM alembic_version")
-                ).scalar()
-            assert stamped == heads[0], "database is not at the new head"
-
-            # the erased user's rows are gone from all five tables
-            with Session(eng) as session:
-                for model, table in (
-                    (OutcomeProposal, "outcome_proposals"),
-                    (GmailScanState, "gmail_scan_state"),
-                    (Feedback, "feedback"),
-                    (AIUsage, "ai_usage"),
-                    (AIJob, "ai_jobs"),
-                ):
-                    left = (
-                        session.query(model)
-                        .filter(model.user_id == erased_uid)
-                        .count()
-                    )
-                    assert left == 0, (
-                        f"{table}: {left} row(s) of the erased user survived "
-                        "the migration"
-                    )
-                    kept = (
-                        session.query(model)
-                        .filter(model.user_id == live_uid)
-                        .count()
-                    )
-                    assert kept == 1, (
-                        f"{table}: the LIVE user's rows were touched "
-                        f"({kept} left)"
-                    )
-                # nothing else moved: every table outside the five keeps
-                # exactly the rows it had
-                expected = {
-                    table: (
-                        counts_before[table] - 1
-                        if table in MIGRATION_TABLES
-                        else counts_before[table]
-                    )
-                    for table in counts_before
-                }
-                assert counts_after == expected, (
-                    f"the migration touched more than the erased user's "
-                    f"rows: {counts_after} != {expected}"
+        # the erased user's rows are gone from all five tables
+        with Session(eng) as session:
+            for model, table in (
+                (OutcomeProposal, "outcome_proposals"),
+                (GmailScanState, "gmail_scan_state"),
+                (Feedback, "feedback"),
+                (AIUsage, "ai_usage"),
+                (AIJob, "ai_jobs"),
+            ):
+                left = (
+                    session.query(model)
+                    .filter(model.user_id == erased_uid)
+                    .count()
                 )
+                assert left == 0, (
+                    f"{table}: {left} row(s) of the erased user survived "
+                    "the migration"
+                )
+                kept = (
+                    session.query(model)
+                    .filter(model.user_id == live_uid)
+                    .count()
+                )
+                assert kept == 1, (
+                    f"{table}: the LIVE user's rows were touched "
+                    f"({kept} left)"
+                )
+            # nothing else moved: every table outside the five keeps
+            # exactly the rows it had
+            expected = {
+                table: (
+                    counts_before[table] - 1
+                    if table in MIGRATION_TABLES
+                    else counts_before[table]
+                )
+                for table in counts_before
+            }
+            assert counts_after == expected, (
+                f"the migration touched more than the erased user's "
+                f"rows: {counts_after} != {expected}"
+            )
 
-            # downgrade is a no-op BY DESIGN — deleted personal data is
-            # not restored
-            command.downgrade(cfg, ERASURE_PARENT_REVISION)
-            assert _schema_shape(eng) == schema_after, (
-                "downgrade changed the schema"
-            )
-            assert _row_counts(eng) == counts_after, (
-                "downgrade restored deleted personal data"
-            )
-        finally:
-            eng.dispose()
+        # downgrade is a no-op BY DESIGN — deleted personal data is
+        # not restored
+        command.downgrade(cfg, ERASURE_PARENT_REVISION)
+        assert _schema_shape(eng) == schema_after, (
+            "downgrade changed the schema"
+        )
+        assert _row_counts(eng) == counts_after, (
+            "downgrade restored deleted personal data"
+        )
+    finally:
+        eng.dispose()
 
 
 # --- AC-4 -----------------------------------------------------------------
@@ -670,67 +668,66 @@ def _console_data_blocks(text):
     return [text[starts[0]:starts[1]], text[starts[1]:]]
 
 
-class TestAC4TheCopyMatchesTheErasure:
-    def test_ac_4(self):
-        from app.api.v1.account import delete_account
+def test_ac_4():
+    from app.api.v1.account import delete_account
 
-        privacy = (REPO_ROOT / "frontend/src/i18n/privacy.ts").read_text()
-        console = (REPO_ROOT / "frontend/src/i18n/console.ts").read_text()
+    privacy = (REPO_ROOT / "frontend/src/i18n/privacy.ts").read_text()
+    console = (REPO_ROOT / "frontend/src/i18n/console.ts").read_text()
 
-        # 1. the privacy notice: the erasure paragraph (07), the retention
-        #    list (06) and the "what we collect" list (02) — in BOTH
-        #    languages, with the same phrases.
-        sections = _privacy_sections(privacy)
-        for number, what in (
-            ("02", "the 'What we collect' list"),
-            ("06", "the 'Everything personal' retention list"),
-            ("07", "the erasure paragraph"),
-        ):
-            blocks = sections[number]
-            assert len(blocks) == 2, (
-                f"section {number} appears {len(blocks)} times — expected "
-                "one English and one Swedish copy"
+    # 1. the privacy notice: the erasure paragraph (07), the retention
+    #    list (06) and the "what we collect" list (02) — in BOTH
+    #    languages, with the same phrases.
+    sections = _privacy_sections(privacy)
+    for number, what in (
+        ("02", "the 'What we collect' list"),
+        ("06", "the 'Everything personal' retention list"),
+        ("07", "the erasure paragraph"),
+    ):
+        blocks = sections[number]
+        assert len(blocks) == 2, (
+            f"section {number} appears {len(blocks)} times — expected "
+            "one English and one Swedish copy"
+        )
+        assert EN_FEEDBACK in blocks[0], (
+            f"privacy section {number} (English, {what}) does not name "
+            "feedback messages"
+        )
+        assert EN_GMAIL in blocks[0], (
+            f"privacy section {number} (English, {what}) does not name "
+            "the Gmail reply-detection data"
+        )
+        assert SV_FEEDBACK in blocks[1], (
+            f"privacy section {number} (Swedish, {what}) does not name "
+            "feedback messages"
+        )
+        assert SV_GMAIL in blocks[1], (
+            f"privacy section {number} (Swedish, {what}) does not name "
+            "the Gmail reply-detection data"
+        )
+
+    # 2. Settings → Your data: both the screen body and the delete
+    #    confirmation dialog, in both languages.
+    en, sv = _console_data_blocks(console)
+    for label, block, feedback, gmail in (
+        ("English", en, EN_FEEDBACK, EN_GMAIL),
+        ("Swedish", sv, SV_FEEDBACK, SV_GMAIL),
+    ):
+        body = block.split("body:")[1].split("exportFailed")[0]
+        confirm = block.split("deleteConfirm:")[1].split("deleteFailed")[0]
+        for where, text in (("body", body), ("deleteConfirm", confirm)):
+            assert feedback in text, (
+                f"console.ts {label} data.{where} does not name "
+                "feedback messages among what deletion removes"
             )
-            assert EN_FEEDBACK in blocks[0], (
-                f"privacy section {number} (English, {what}) does not name "
-                "feedback messages"
-            )
-            assert EN_GMAIL in blocks[0], (
-                f"privacy section {number} (English, {what}) does not name "
-                "the Gmail reply-detection data"
-            )
-            assert SV_FEEDBACK in blocks[1], (
-                f"privacy section {number} (Swedish, {what}) does not name "
-                "feedback messages"
-            )
-            assert SV_GMAIL in blocks[1], (
-                f"privacy section {number} (Swedish, {what}) does not name "
-                "the Gmail reply-detection data"
+            assert gmail in text, (
+                f"console.ts {label} data.{where} does not name the "
+                "Gmail reply-detection data among what deletion removes"
             )
 
-        # 2. Settings → Your data: both the screen body and the delete
-        #    confirmation dialog, in both languages.
-        en, sv = _console_data_blocks(console)
-        for label, block, feedback, gmail in (
-            ("English", en, EN_FEEDBACK, EN_GMAIL),
-            ("Swedish", sv, SV_FEEDBACK, SV_GMAIL),
-        ):
-            body = block.split("body:")[1].split("exportFailed")[0]
-            confirm = block.split("deleteConfirm:")[1].split("deleteFailed")[0]
-            for where, text in (("body", body), ("deleteConfirm", confirm)):
-                assert feedback in text, (
-                    f"console.ts {label} data.{where} does not name "
-                    "feedback messages among what deletion removes"
-                )
-                assert gmail in text, (
-                    f"console.ts {label} data.{where} does not name the "
-                    "Gmail reply-detection data among what deletion removes"
-                )
-
-        # 3. the route docstring names the tables it deletes
-        doc = delete_account.__doc__ or ""
-        for table in ("outcome_proposals", "gmail_scan_state", "feedback"):
-            assert table in doc, (
-                f"delete_account's docstring does not list {table} among "
-                "the erased tables"
-            )
+    # 3. the route docstring names the tables it deletes
+    doc = delete_account.__doc__ or ""
+    for table in ("outcome_proposals", "gmail_scan_state", "feedback"):
+        assert table in doc, (
+            f"delete_account's docstring does not list {table} among "
+            "the erased tables"
+        )
