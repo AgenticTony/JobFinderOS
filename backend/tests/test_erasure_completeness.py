@@ -495,11 +495,20 @@ def test_ac_3(tmp_path):
     script = ScriptDirectory.from_config(Config(str(ALEMBIC_INI)))
     heads = script.get_heads()
     assert len(heads) == 1, f"the revision graph has {len(heads)} heads"
-    head_path = Path(script.get_revision(heads[0]).path)
-    assert "_erasure_" in head_path.name, (
-        f"head migration is {head_path.name}, not the erasure data "
-        "migration"
-    )
+    # The erasure data migration is located BY FILE NAME, never as "the
+    # head": REG3's manual_job_creators migration now sits on top of it,
+    # and the next migration will sit on top of that — upgrading to
+    # 'head' here would run those schema changes against a database whose
+    # rows were seeded for the metadata's CURRENT shape, and the
+    # data-only assertion below would fail for a reason that has nothing
+    # to do with erasure (the '-1' trap test_pipeline_concurrency.py
+    # documents for downgrades, on the upgrade side).
+    erasure_revision = None
+    for rev in script.walk_revisions():
+        if "_erasure_" in Path(rev.path).name:
+            erasure_revision = rev.revision
+            break
+    assert erasure_revision, "no migration with '_erasure_' in its file name"
 
     url = f"sqlite:///{tmp_path / 'erasure_migration.db'}"
     cfg = Config(str(ALEMBIC_INI))
@@ -566,7 +575,7 @@ def test_ac_3(tmp_path):
         schema_before = _schema_shape(eng)
         counts_before = _row_counts(eng)
 
-        command.upgrade(cfg, "head")
+        command.upgrade(cfg, erasure_revision)
 
         schema_after = _schema_shape(eng)
         counts_after = _row_counts(eng)
@@ -578,7 +587,9 @@ def test_ac_3(tmp_path):
             stamped = conn.execute(
                 sa_text("SELECT version_num FROM alembic_version")
             ).scalar()
-        assert stamped == heads[0], "database is not at the new head"
+        assert stamped == erasure_revision, (
+            "database is not stamped at the erasure migration"
+        )
 
         # the erased user's rows are gone from all five tables
         with Session(eng) as session:

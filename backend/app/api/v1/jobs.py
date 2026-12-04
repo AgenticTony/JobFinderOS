@@ -8,7 +8,7 @@ from app.core.database import get_db
 from app.core.dedupe import dedupe_key_for
 from app.core.ratelimit import enforce
 from app.crud import get_job, list_jobs
-from app.models import JobPosting, User
+from app.models import JobPosting, ManualJobCreator, User
 from app.schemas.common import dump_json_list
 from app.schemas.job import JobCreate, JobDetailResponse, JobResponse
 
@@ -42,7 +42,15 @@ async def get_job_detail(
 async def create_manual_job(
     payload: JobCreate, db: Session = Depends(get_db), user: User = Depends(get_authenticated_user)
 ):
-    """Add a job manually (e.g. pasted from a site we don't scrape yet)."""
+    """Add a job manually (e.g. pasted from a site we don't scrape yet).
+
+    REG3: the posting and its manual_job_creators row (user_id = the
+    caller) are written in ONE commit — a job stored without its creator
+    row would be gated out of the creator's own matching forever (the
+    exemption is keyed on that row), so a failed creator write must take
+    the job with it. Who created a job is never exposed: the response
+    carries only the shared pool's columns.
+    """
     # P1-3: every attempt counts — the burst is the attack, valid or not
     enforce(user.id, "job_create")
     job = JobPosting(
@@ -61,6 +69,8 @@ async def create_manual_job(
     )
     job.dedupe_key = dedupe_key_for(job.title, job.company, job.location)
     db.add(job)
+    db.flush()  # job_posting_id for the creator row
+    db.add(ManualJobCreator(job_posting_id=job.id, user_id=user.id))
     db.commit()
     db.refresh(job)
     return JobDetailResponse.from_orm_job(job)

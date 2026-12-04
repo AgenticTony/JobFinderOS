@@ -264,7 +264,7 @@ def passes_radius_gate(job: NormalizedJob, ctx: Dict) -> bool:
     return True
 
 
-def stored_job_in_user_scope(job, ctx: Dict) -> bool:
+def stored_job_in_user_scope(job, ctx: Dict, *, user_id=None, creator_job_ids=frozenset()) -> bool:
     """PIPE-16: the ingest gate, mirrored at MATCH time for a stored row.
 
     The scheduled hunt stores a job when it fits ANY user's scope, so
@@ -286,16 +286,31 @@ def stored_job_in_user_scope(job, ctx: Dict) -> bool:
     would strand exactly the neighbouring-kommun jobs the radius fetch
     exists to catch); every other row gets the full gate.
 
-    REG3 (open, P2): manual jobs carry blank/loose locations by design
-    and would be skipped here for their own creator. Exempting them is
-    NOT safe until job_postings grows a created_by column — without one,
-    an exemption also admits OTHER users' manual entries into this
-    user's AI window (the exact spend leak this gate exists to stop).
-    With skip-not-dismiss semantics the skip is at least no longer
-    permanent; the real fix is created_by + exempt only the creator.
+    REG3 (FIXED 2026-12-04, reg3-manual-job-creator): a manual job whose
+    id is in `creator_job_ids` — the calling user's manual_job_creators
+    rows, fetched by the caller in one query — is in scope for THAT user
+    alone. Manual jobs carry blank or foreign locations by design (the
+    user pasted them from a site we do not scrape), so without the
+    exemption the creator's own job was invisible and unapprovable. The
+    exemption is keyed on provenance, never on source: another user's
+    manual entries stay out of this user's AI window, which is the spend
+    leak PIPE-16 exists to stop, and a manual job with no
+    manual_job_creators row (created before the migration) is gated
+    exactly as it always was. `user_id=None` keeps the pre-REG3
+    behaviour byte-for-byte — callers that have no user to exempt (the
+    union contexts, scripts) pass nothing and see no exemption.
+
+    Still a pure predicate: no database access, no session. The caller
+    owns the one query that resolves creator_job_ids.
     """
     from app.services.geo import geo_plan
 
+    if (
+        user_id is not None
+        and job.source == "manual"
+        and getattr(job, "id", None) in creator_job_ids
+    ):
+        return True
     if job.source == "jobtech" and geo_plan(ctx) is not None:
         return passes_radius_gate(job, ctx)
     return passes_location_filter(job, ctx)

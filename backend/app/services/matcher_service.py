@@ -567,12 +567,26 @@ def _apply_cheap_gates(db, user_id, unmatched, service, languages,
     # CURRENT preferences, not a verdict on the job — so it is a skip,
     # re-evaluated each run at zero cost (the gate is a Python filter;
     # no AI, no DB write). A job re-enters the moment the scope admits it.
+    #
+    # REG3 (2026-12-04): the caller's own manual jobs are exempt from the
+    # location half of this gate. Provenance is fetched in ONE query here
+    # (manual_job_creators is keyed by user) and handed to the predicate,
+    # which stays pure — no session, no second location policy.
+    from app.models import ManualJobCreator
     from app.services.pipeline import build_scrape_context, stored_job_in_user_scope
 
     scope_ctx = build_scrape_context(db, user_id=user_id)
     if scope_ctx:
+        creator_job_ids = frozenset(
+            row[0]
+            for row in db.query(ManualJobCreator.job_posting_id)
+            .filter(ManualJobCreator.user_id == user_id)
+            .all()
+        )
         out_of_scope = [
-            j for j in unmatched if not stored_job_in_user_scope(j, scope_ctx)
+            j for j in unmatched
+            if not stored_job_in_user_scope(
+                j, scope_ctx, user_id=user_id, creator_job_ids=creator_job_ids)
         ]
         if out_of_scope:
             logger.info(
