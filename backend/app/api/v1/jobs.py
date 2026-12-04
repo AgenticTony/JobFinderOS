@@ -8,7 +8,7 @@ from app.core.database import get_db
 from app.core.dedupe import dedupe_key_for
 from app.core.ratelimit import enforce
 from app.crud import get_job, list_jobs
-from app.models import JobPosting, User
+from app.models import JobPosting, ManualJobCreator, User
 from app.schemas.common import dump_json_list
 from app.schemas.job import JobCreate, JobDetailResponse, JobResponse
 
@@ -61,6 +61,14 @@ async def create_manual_job(
     )
     job.dedupe_key = dedupe_key_for(job.title, job.company, job.location)
     db.add(job)
+    # REG3: flush for the id, then write the creator row in the SAME
+    # commit — if either write fails, neither lands. A creator-less
+    # manual job would silently lose its scope-gate exemption forever
+    # (the exemption reads manual_job_creators, and nothing re-derives
+    # it later); a job whose creator row landed separately would leave
+    # the request 500-ing with the paste already in the shared pool.
+    db.flush()
+    db.add(ManualJobCreator(job_posting_id=job.id, user_id=user.id))
     db.commit()
     db.refresh(job)
     return JobDetailResponse.from_orm_job(job)

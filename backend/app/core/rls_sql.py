@@ -43,6 +43,10 @@ USER_TABLES = [
     # WO-31: the durable AI job queue — request sessions enqueue and read
     # their own rows; the drainer runs on the service factory.
     "ai_jobs",
+    # REG3: who pasted a manual job — per-user rows read by the scope
+    # exemption. job_postings itself stays in SHARED_READ_TABLES: the
+    # job row never learns its creator.
+    "manual_job_creators",
 ]
 ALL_RLS_TABLES = USER_TABLES + ["users"]
 

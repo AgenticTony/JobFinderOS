@@ -6,7 +6,7 @@ Jobs arrive from scrapers (Arbeitnow, Remotive, Jobicy, Working Nomads)
 or manual entry, then flow through: new -> matched -> approved/rejected -> applied.
 """
 
-from sqlalchemy import Column, DateTime, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid
 
 from app.core.orm import Base
 from app.core.timeutil import utc_now
@@ -63,3 +63,33 @@ class JobPosting(Base):
 
     def __repr__(self):
         return f"<JobPosting {self.title} @ {self.company} [{self.source}]>"
+
+
+class ManualJobCreator(Base):
+    """REG3 (2026-12-04): who pasted a manual job — per-user data, never
+    a column on the shared job_postings row.
+
+    The PIPE-16 scope gate skipped manual jobs for everyone, including
+    their own creator (manual pastes carry blank/loose locations by
+    design). Exempting them needed the creator's identity, and putting
+    it on job_postings would have made one user's paste visible
+    bookkeeping for every other tenant of the shared pool. This table is
+    the outcome_proposals/feedback shape instead: user-owned rows under
+    the own_rows RLS policy, invisible to other request sessions.
+
+    job_posting_id is the primary key — a manual job has at most one
+    creator. The CASCADE follows job_postings (a purged posting takes
+    its creator row); the users FK deliberately carries NO on-delete
+    action, because erasure TOMBSTONES the users row (MIG-WO2) and
+    deletes these rows explicitly in _erase_local_rows (AC-4).
+    """
+
+    __tablename__ = "manual_job_creators"
+
+    job_posting_id = Column(
+        Integer, ForeignKey("job_postings.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id = Column(Uuid, ForeignKey("users.id"), nullable=False, index=True)
+
+    def __repr__(self):
+        return f"<ManualJobCreator job={self.job_posting_id} user={self.user_id}>"

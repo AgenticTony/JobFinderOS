@@ -264,7 +264,9 @@ def passes_radius_gate(job: NormalizedJob, ctx: Dict) -> bool:
     return True
 
 
-def stored_job_in_user_scope(job, ctx: Dict) -> bool:
+def stored_job_in_user_scope(
+    job, ctx: Dict, *, user_id=None, creator_job_ids=frozenset()
+) -> bool:
     """PIPE-16: the ingest gate, mirrored at MATCH time for a stored row.
 
     The scheduled hunt stores a job when it fits ANY user's scope, so
@@ -286,16 +288,27 @@ def stored_job_in_user_scope(job, ctx: Dict) -> bool:
     would strand exactly the neighbouring-kommun jobs the radius fetch
     exists to catch); every other row gets the full gate.
 
-    REG3 (open, P2): manual jobs carry blank/loose locations by design
-    and would be skipped here for their own creator. Exempting them is
-    NOT safe until job_postings grows a created_by column — without one,
-    an exemption also admits OTHER users' manual entries into this
-    user's AI window (the exact spend leak this gate exists to stop).
-    With skip-not-dismiss semantics the skip is at least no longer
-    permanent; the real fix is created_by + exempt only the creator.
+    REG3 (fixed 2026-12-04, reg3-manual-job-creator): manual jobs carry
+    blank/loose locations by design and were skipped here even for
+    their own creator. The exemption is keyed on manual_job_creators —
+    a per-user table, never a column on the shared job_postings row —
+    and this predicate stays PURE: when the caller passes user_id plus
+    that user's manual_job_creators job_posting_ids (ONE query, fetched
+    by the caller from the session the caller already holds), a manual
+    job whose id is among them is in scope FOR THAT USER ALONE.
+    Nobody else's out-of-scope manual entry is admitted — that is the
+    exact spend leak this gate exists to stop — and user_id=None keeps
+    the pre-REG3 behaviour exactly. The exemption bypasses ONLY this
+    gate: language and dedupe still apply to the creator's own pastes.
     """
     from app.services.geo import geo_plan
 
+    if (
+        user_id is not None
+        and job.source == "manual"
+        and job.id in creator_job_ids
+    ):
+        return True
     if job.source == "jobtech" and geo_plan(ctx) is not None:
         return passes_radius_gate(job, ctx)
     return passes_location_filter(job, ctx)
