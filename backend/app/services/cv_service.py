@@ -36,14 +36,22 @@ UPLOAD_DIR = os.getenv("CV_UPLOAD_DIR", "uploads/cvs")
 def _store_cv_file(content: bytes, filename: str) -> Tuple[str, str]:
     """Persist the CV PDF via the storage backend (local disk by default,
     Supabase Storage when STORAGE_BACKEND=supabase) so it can be attached
-    to applications. Returns (storage key, original safe filename)."""
+    to applications. Returns (storage key, original safe filename).
+
+    The stored object's name is uuid4().hex + the extension — NEVER any
+    part of the uploaded file name: a CV name is typically the person's
+    own name (Firstname_Lastname_CV.pdf), and the key is what storage
+    INFO lines, erasure warnings and the operator alarm log. The safe
+    name still travels as the SECOND value (Profile.cv_file_name, the
+    attachment's display name) — only the key is anonymised."""
     from app.services.storage import get_storage
 
     safe = filename.rsplit("/", 1)[-1].replace(" ", "_") or "cv.pdf"
-    stored_name = f"{uuid.uuid4().hex[:8]}_{safe}"
+    ext = ".docx" if safe.lower().endswith(".docx") else ".pdf"
+    stored_name = f"{uuid.uuid4().hex}{ext}"
     mime = (
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        if safe.lower().endswith(".docx")
+        if ext == ".docx"
         else "application/pdf"
     )
     key = get_storage().save(stored_name, content, mime)
@@ -240,7 +248,10 @@ def create_or_replace_profile_from_cv(
     else:
         FileService.validate_pdf(file_content)
         cv_text = FileService.extract_text_from_pdf(file_content)
-    path, safe_name = _store_cv_file(file_content, filename)
+    # Second value (the safe name) is deliberately dropped here: it is
+    # Profile.cv_file_name's business (set below from the RAW name), and
+    # logging it would reintroduce the name this change removes.
+    path, _safe_name = _store_cv_file(file_content, filename)
 
     extracted: Optional[dict] = None
     if not extract:
@@ -304,7 +315,10 @@ def create_or_replace_profile_from_cv(
         # Deferred uploads sync when run_extract_job lands the name.
         _sync_contact_first_name(db, profile, user_id=user_id)
 
-    logger.info("Saved profile id=%s (user=%s) from %s", profile.id, user_id, safe_name)
+    # No file name here (cv-key-no-filename): it is typically the person's
+    # own name, and this record outlives the CV. The profile id and user
+    # id stay — they are what an operator joins on.
+    logger.info("Saved profile id=%s (user=%s)", profile.id, user_id)
     return profile
 
 
