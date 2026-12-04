@@ -5090,7 +5090,11 @@ class TestCvFileStorageMime:
         docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         assert captured[0][1] == docx_mime, "docx stored with wrong content type"
         assert captured[1][1] == "application/pdf"
-        assert captured[0][0].endswith("mitt_cv.docx")
+        # The stored object's name carries NO part of the uploaded name
+        # (cv-key-no-filename): random hex + the extension, only.
+        assert captured[0][0].endswith(".docx")
+        assert "mitt" not in captured[0][0]
+        assert "cv.docx" not in captured[0][0]
 
 
 class TestTailorPromptLanguageRule:
