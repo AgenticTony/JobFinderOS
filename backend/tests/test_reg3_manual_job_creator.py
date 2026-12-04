@@ -473,10 +473,11 @@ def test_ac_2(client, db):
     assert db.query(ManualJobCreator).count() == creators_before
 
     # ---- Postgres only: the RLS layer guards the Data API path --------
-    # Skipped on SQLite exactly the way tests/test_rls.py skips (same
-    # dialect check, same reason: "RLS is Postgres-only — the migration
-    # and listener no-op on SQLite"). A guarded call rather than
-    # pytest.skip() so the SQLite run of THIS test still reports passed.
+    # The dialect check is the one tests/test_rls.py gates its whole
+    # module on (same condition, same reason: "RLS is Postgres-only —
+    # the migration and listener no-op on SQLite"). Here it guards a
+    # block instead of the test, so everything above — the one-commit
+    # and no-leak proofs — still runs on the SQLite suite.
     if engine.dialect.name == "postgresql":
         with RequestSessionLocal() as session:
             session.info["rls_sub"] = uid_b
