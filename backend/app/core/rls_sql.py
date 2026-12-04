@@ -43,6 +43,10 @@ USER_TABLES = [
     # WO-31: the durable AI job queue — request sessions enqueue and read
     # their own rows; the drainer runs on the service factory.
     "ai_jobs",
+    # REG3: who created a manual job — user-owned (one row per manual
+    # posting, written by the creating request session), same own_rows
+    # policy shape as the rest.
+    "manual_job_creators",
 ]
 ALL_RLS_TABLES = USER_TABLES + ["users"]
 

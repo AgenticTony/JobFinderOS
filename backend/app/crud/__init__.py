@@ -167,7 +167,7 @@ _POOL_FEED_CACHE: dict = {}
 _POOL_FEED_CACHE_MAX_KEYS = 64
 
 
-def _scoped_feed_counts(db: Session, scope_ctx: dict):
+def _scoped_feed_counts(db: Session, scope_ctx: dict, *, user_id=None):
     """(feed_total, feed_last_24h) for one user's scope — the O(pool)
     part of get_stats, cached.
 
@@ -181,6 +181,11 @@ def _scoped_feed_counts(db: Session, scope_ctx: dict):
         out of "last 24h" while the pool idles between hunts, so the
         sliding count is recomputed at most hourly (and immediately on
         any pool write). feed_total stays exact-on-pool-change.
+      - REG3: the user id rides the key whenever a non-None user_id is
+        passed. Two users can share one scope fingerprint, and their
+        feeds differ now that the creator exemption (manual_job_creators)
+        is part of the predicate — a key without the user would serve
+        user A's Hunted count to user B.
     """
     import json as _json
 
@@ -194,18 +199,40 @@ def _scoped_feed_counts(db: Session, scope_ctx: dict):
         _json.dumps(scope_ctx, sort_keys=True, default=str),
         probe[0], str(probe[1]), hour_bucket,
     )
+    if user_id is not None:
+        key = key + (user_id,)
     cached = _POOL_FEED_CACHE.get(key)
     if cached is not None:
         return cached
 
+    # REG3: the caller's own manual jobs, in ONE query. Fetched after the
+    # cache probe — a hit needs no provenance, and manual_job_creators is
+    # indexed on user_id.
+    creator_job_ids = frozenset()
+    if user_id is not None:
+        from app.models import ManualJobCreator
+
+        creator_job_ids = frozenset(
+            row[0]
+            for row in db.query(ManualJobCreator.job_posting_id)
+            .filter(ManualJobCreator.user_id == user_id)
+            .all()
+        )
+
     # Attribute access on Row works for the gate (source/remote/
     # location), so the slim column load is a drop-in for the ORM
-    # objects without loading descriptions.
+    # objects without loading descriptions. JobPosting.id rides along
+    # for REG3's creator exemption (never the entity: the 2026-09-11
+    # egress incident was exactly this query hydrating descriptions).
     pool_rows = db.query(
-        JobPosting.source, JobPosting.remote,
+        JobPosting.id, JobPosting.source, JobPosting.remote,
         JobPosting.location, JobPosting.scraped_at,
     ).all()
-    feed = [j for j in pool_rows if stored_job_in_user_scope(j, scope_ctx)]
+    feed = [
+        j for j in pool_rows
+        if stored_job_in_user_scope(
+            j, scope_ctx, user_id=user_id, creator_job_ids=creator_job_ids)
+    ]
     day_ago = utc_now() - timedelta(hours=24)
     result = (len(feed), sum(1 for j in feed if j.scraped_at >= day_ago))
     if len(_POOL_FEED_CACHE) >= _POOL_FEED_CACHE_MAX_KEYS:
@@ -221,7 +248,9 @@ def get_stats(db: Session, *, user_id) -> dict:
     PERSONAL FUNNEL (owner decision 2026-09-01): every count is the
     user's own. Hunted / +N-in-24h count jobs stored in THIS user's
     scope (the same stored_job_in_user_scope predicate matching
-    applies — no second location policy to drift). Deliberately NOT
+    applies — no second location policy to drift; REG3 adds the caller's
+    own manual_job_creators rows to that scope, so one user's pastes
+    count in their Hunted and nobody else's). Deliberately NOT
     bounded by the join date: the first match run scores the
     pre-existing pool by design (instant day-one value), so bounding
     Hunted but not Matched would invert the funnel — Matched greater
@@ -281,7 +310,9 @@ def get_stats(db: Session, *, user_id) -> dict:
         feed_total = 0
         feed_last_24h = 0
     else:
-        feed_total, feed_last_24h = _scoped_feed_counts(db, scope_ctx)
+        feed_total, feed_last_24h = _scoped_feed_counts(
+            db, scope_ctx, user_id=user_id
+        )
 
     user_decisions = {
         "approved": match_q.filter(MatchResult.decision == "approved").count(),

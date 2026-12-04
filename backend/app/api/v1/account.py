@@ -30,9 +30,12 @@ async def delete_account(
 ):
     """Erase the account and every personal row: the Supabase identity,
     profile (+CV file), matches, drafts, applications, then the user row —
-    plus outcome_proposals, gmail_scan_state, feedback, ai_usage and
-    ai_jobs, every table that points at the person.
-    Job postings are shared scraped data and stay. Composio connections
+    plus outcome_proposals, gmail_scan_state, feedback, ai_usage,
+    ai_jobs and manual_job_creators, every table that points at the
+    person.
+    Job postings are shared scraped data and stay (their creator rows go;
+    after erasure no user is exempted from the scope gate for those jobs).
+    Composio connections
     are keyed by user id and become orphaned on Composio's side —
     teardown lands with the Composio send-path work (noted, not silently
     claimed).
@@ -132,7 +135,13 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
     # deleted, so the FK's ON DELETE CASCADE never fires. A suggest
     # result is CV-derived; an in-flight job's result is dropped by its
     # handler (draft/user gone), never written.
-    from app.models import AIJob, Feedback, GmailScanState, OutcomeProposal
+    from app.models import (
+        AIJob,
+        Feedback,
+        GmailScanState,
+        ManualJobCreator,
+        OutcomeProposal,
+    )
 
     db.query(AIJob).filter(AIJob.user_id == uid).delete(synchronize_session=False)
 
@@ -158,6 +167,16 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
     feedback = db.query(Feedback).filter(Feedback.user_id == uid).delete(
         synchronize_session=False
     )
+    # REG3: the creator link is personal (it exempts THIS user's manual
+    # jobs from the scope gate), so it dies with the account — on this
+    # same request session and in this same children-first commit. The
+    # JOB rows are shared and stay; with the link gone, no user is
+    # exempted for them. The users FK carries no ON DELETE action on
+    # purpose (the tombstone below never fires one), which is exactly why
+    # this explicit delete is here.
+    manual_creators = db.query(ManualJobCreator).filter(
+        ManualJobCreator.user_id == uid
+    ).delete(synchronize_session=False)
     applications = db.query(Application).filter(Application.user_id == uid).delete()
     drafts = db.query(ApplicationDraft).filter(ApplicationDraft.user_id == uid).delete()
     matches = db.query(MatchResult).filter(MatchResult.user_id == uid).delete()
@@ -246,7 +265,7 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
     logger.info(
         "GDPR erasure: user=%s — %d matches, %d drafts, %d applications, "
         "%d profiles, %d ai_usage rows, %d outcome_proposals, %d feedback, "
-        "%d gmail_scan_state, %d CV file(s)",
+        "%d gmail_scan_state, %d manual_job_creators, %d CV file(s)",
         uid,
         matches,
         drafts,
@@ -256,6 +275,7 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
         outcome_proposals,
         feedback,
         scan_states,
+        manual_creators,
         deleted_files,
     )
 
