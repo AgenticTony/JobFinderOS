@@ -241,6 +241,12 @@ jobs:
         with:
           inputs: backend/requirements.lock
           no-deps: true
+          # CVE-2026-137940 (Pillow ImageMath INT32_MIN / -1 crash): no
+          # fixed Pillow exists yet (13.0.0 is the latest). Unreachable
+          # here: Pillow comes in only through pdfplumber, and neither the
+          # app nor any installed package calls ImageMath. Remove this
+          # line as soon as a fixed Pillow ships, and bump the locks.
+          ignore-vulns: CVE-2026-137940
 
   blueprint:
     name: Render blueprint (render.yaml valid)
