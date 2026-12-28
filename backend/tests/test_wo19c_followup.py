@@ -381,3 +381,236 @@ def test_ac_1(db, client, monkeypatch):
         "expected once")
     for item in top:
         assert item["language_note"] == expected_by_id[item["id"]]
+
+
+# ── PR #201 review, round 1 ─────────────────────────────────────────────
+# Nine findings against the follow-up above, all reproduced on its head.
+# "Main" is the #200 detector. The first three are REGRESSIONS — real
+# requirements main detected that the follow-up lost; the rest are false
+# flags main never raised. Every row is an invented sentence.
+
+#: (description, expected required_languages names, in order) — what main
+#: detected, unchanged
+_REVIEW_REGRESSION_ROWS = [
+    # the tail guard was too narrow for the fluency adjectives
+    ("Native English speaker with experience in sales.", ["English"]),
+    ("We are looking for a fluent Swedish speaker.", ["Swedish"]),
+    ("Fluent English speakers wanted.", ["English"]),
+    ("Excellent Swedish writing skills.", ["Swedish"]),
+    ("Professional English level.", ["English"]),
+    ("Flytande svenska muntligt och skriftligt.", ["Swedish"]),
+    ("Fluent English/Swedish.", ["English", "Swedish"]),
+    ("Flytande svenska & engelska.", ["Swedish", "English"]),
+    ("<strong>Fluent in German</strong>", ["German"]),
+    # a document requirement beside the language cost the language
+    ("Krav: körkort och flytande svenska.", ["Swedish"]),
+    ("Fluent Swedish and a valid driving licence are required.", ["Swedish"]),
+    ("You need a driver's license and fluent Swedish.", ["Swedish"]),
+    # a requirement word may reach across a comma into a bare list item
+    ("Krav: Python, svenska.", ["Swedish"]),
+    ("Requires Python, Swedish.", ["Swedish"]),
+    ("Krav: Java, svenska och engelska.", ["Swedish", "English"]),
+]
+
+#: a review row whose answer is neither the bare language nor empty
+_REVIEW_PARTIAL_ROWS = [
+    # nothing is inherited across a comma into a statement of its own
+    ("You must speak English, Swedish is a plus.", ["English"]),
+]
+
+#: descriptions that state NO language requirement
+_REVIEW_NOT_REQUIRED = [
+    # either/or lists of three
+    "You must speak Swedish, German or English.",
+    "Required: Swedish, German or English.",
+    "Du talar svenska, engelska eller tyska.",
+    # optional skills
+    "Knowledge of Swedish is a plus.",
+    "Svenska som modersmål är meriterande.",
+    "Svenska som modersmål behövs inte.",
+    # a skill frame landed on an adjective: the noun after the name is
+    # the thing required (law, standards), or the employer's own field
+    "Knowledge of Swedish law is a must.",
+    "You must understand German engineering standards.",
+    "You should understand Swedish customers.",
+    # speech verbs in the employer's voice
+    "Vi talar svenska på kontoret.",
+    "Vi skriver svenska artiklar om teknik.",
+    "Du kommer att tala med svenska kunder dagligen.",
+    # a requirement word after the name that belongs to something else
+    # (the office, the team), or that is negated
+    "Our Swedish office must be on-site.",
+    "Your manager must approve; the Swedish team must sign off.",
+    "Swedish must not be a barrier.",
+]
+
+
+@pytest.mark.parametrize("description, expected", _REVIEW_REGRESSION_ROWS)
+def test_review_regression(description, expected):
+    """A requirement the first version detected is detected again — exactly
+    that language (those languages), nothing more."""
+    from app.services.language_requirement import required_languages
+
+    assert [name for name, _sentence in required_languages(description)] \
+        == expected
+
+
+@pytest.mark.parametrize("description, expected", _REVIEW_PARTIAL_ROWS)
+def test_review_partial(description, expected):
+    """A comma segment that makes a statement of its own never inherits the
+    previous segment's requirement: only the language that segment itself
+    states comes back."""
+    from app.services.language_requirement import required_languages
+
+    assert [name for name, _sentence in required_languages(description)] \
+        == expected
+
+
+@pytest.mark.parametrize(
+    "description", _REVIEW_NOT_REQUIRED,
+    ids=[f"not-required[{d}]" for d in _REVIEW_NOT_REQUIRED])
+def test_review_not_required(description):
+    """Wording the first version left alone raises no flag: an either/or
+    list (of any length), an optional skill, an adjective on a thing that
+    is not the language skill, the employer's own language use, and a
+    requirement word that belongs to something else (the office, the
+    team) or is negated."""
+    from app.services.language_requirement import required_languages
+
+    assert required_languages(description) == []
+
+
+# ── PR #201 review, round 1 — the fix attacked ──────────────────────────
+# Sentences written to break the fix above, not listed in the review.
+# Each one was wrong at some point while the fix was being built (on the
+# review's head, or on an intermediate version of the fix): they pin the
+# shared rules so a narrower patch cannot pass the rows above and lose
+# these. All invented.
+
+#: (description, expected required_languages names, in order)
+_ATTACK_REQUIRED_ROWS = [
+    # the list continues through items that are not languages
+    ("Krav: Python, SQL, svenska.", ["Swedish"]),
+    # a fluency adverb / a skill noun after the name is still the skill
+    ("You must speak Swedish fluently.", ["Swedish"]),
+    ("You must understand Swedish well enough to read legal texts.",
+     ["Swedish"]),
+    ("Swedish mother tongue is required.", ["Swedish"]),
+    ("Excellent English grammar.", ["English"]),
+    # a conjunction / an adverbial after the name is still the skill
+    ("You must speak Swedish when talking to customers.", ["Swedish"]),
+    ("Du talar svenska varje dag.", ["Swedish"]),
+    ("Du behärskar svenska bra.", ["Swedish"]),
+    # the modal after the name, about the language itself
+    ("English must be your first language.", ["English"]),
+    # a list that opens on the far side of the comma inherits
+    ("Fluent German, Italian and Dutch are essential.",
+     ["German", "Italian", "Dutch"]),
+    ("You must speak English, Swedish.", ["English", "Swedish"]),
+    # a closing tag is nothing following the name
+    ("<strong>Professional English</strong> is a must.", ["English"]),
+    ("<li>Required: German</li>", ["German"]),
+    # so are an ampersand and a slash between names
+    ("Professional English & German.", ["English", "German"]),
+    ("Professional English/Swedish.", ["English", "Swedish"]),
+    # the fluency adjectives carry no guard: a malformed ad that starts
+    # its next sentence without punctuation still gets its requirement
+    ("You are fluent in Italian Experience with support systems helps",
+     ["Italian"]),
+    ("Du har flytande svenska Vi arbetar i små team", ["Swedish"]),
+]
+
+#: (description, expected required_languages names, in order)
+_ATTACK_PARTIAL_ROWS = [
+    # an optional skill beside a required one
+    ("Fluent Swedish is an advantage, but English is required.",
+     ["English"]),
+    # a statement of its own across the comma inherits nothing
+    ("You must speak English, Swedish customers are based in Berlin.",
+     ["English"]),
+]
+
+#: descriptions that state NO language requirement
+_ATTACK_NOT_REQUIRED = [
+    # Swedish puts the subject after the verb when a sentence opens on
+    # an adverbial
+    "Hos oss talar vi svenska och engelska.",
+    "På kontoret pratar vi svenska.",
+    "Ni talar svenska på kontoret.",
+    # the list item the frame lands on is part of the either/or
+    "Fluent Swedish, English or German are required.",
+    "Krav: svenska, engelska eller tyska.",
+    # a plus for the last name is a plus for the whole list
+    "Fluent German, Italian and Dutch is a plus.",
+    "Flytande svenska är en fördel.",
+    "Knowledge of Swedish is helpful.",
+    # the adjective sits on a thing, in any of the guarded frames
+    "Knowledge of Spanish tax law.",
+    "You should understand Swedish customers very well.",
+    "<strong>Professional English</strong> bakery",
+    "Du kommer att skriva svenska rapporter.",
+    "Vi kommunicerar på engelska och svenska.",
+    "Vi skriver på engelska i bloggen.",
+    # a document requirement reached through the requirement word before
+    "Krav: Swedish driving licence.",
+    "Requires a Swedish driver's license.",
+]
+
+
+@pytest.mark.parametrize("description, expected",
+                         _ATTACK_REQUIRED_ROWS + _ATTACK_PARTIAL_ROWS)
+def test_review_attack_required(description, expected):
+    """A requirement phrasing built to break the fix returns exactly the
+    languages it requires."""
+    from app.services.language_requirement import required_languages
+
+    assert [name for name, _sentence in required_languages(description)] \
+        == expected
+
+
+@pytest.mark.parametrize(
+    "description", _ATTACK_NOT_REQUIRED,
+    ids=[f"not-required[{d}]" for d in _ATTACK_NOT_REQUIRED])
+def test_review_attack_not_required(description):
+    """A non-requirement phrasing built to break the fix flags nothing."""
+    from app.services.language_requirement import required_languages
+
+    assert required_languages(description) == []
+
+
+# ── PR #201 review, round 1 — hostile input ────────────────────────────
+# The detector runs when matches are READ, on text that has no length
+# limit and that a user can paste into a manual job.
+
+#: (description, expected required_languages names) — the two shapes
+#: that were QUADRATIC while the fix above was being built
+_HOSTILE_ROWS = [
+    # a '<' that no '>' closes, after every name: the tag skip
+    ("Knowledge of Swedish <a " * 20000, []),
+    # one bare either/or list of 20,000 names (nothing but a connector
+    # between them, so they are ONE list): the list poisoning
+    (" or ".join(["Swedish"] * 20000), []),
+]
+
+
+@pytest.mark.parametrize("description, expected", _HOSTILE_ROWS)
+def test_review_linear_on_hostile_input(description, expected):
+    """Linear on hostile input, measured not argued (the address
+    scrubber's rule): each ~200,000-character pattern completes well
+    under its budget. Both budgets were red before the fixes that shaped
+    them — 7.6 s (an unbounded tag body) and 3.2 s (the list re-added
+    once per pair) on the build machine. The verdict is pinned too:
+    neither description states a requirement."""
+    import time
+
+    from app.services.language_requirement import required_languages
+
+    budget = 2.5
+    assert len(description) >= 150_000
+    t0 = time.perf_counter()
+    found = [name for name, _sentence in required_languages(description)]
+    elapsed = time.perf_counter() - t0
+    assert elapsed < budget, (
+        f"the detector took {elapsed:.3f}s on {len(description)} "
+        f"characters (budget {budget}s) — it is not linear")
+    assert found == expected

@@ -23,16 +23,18 @@ Owner decisions baked in (they supersede rows in the WO's design C.2):
 Detection, per clause of each sentence, and within a clause per COMMA
 segment — a negation kills only the requirement it is about ("Fluent
 Swedish is required, no prior experience needed." keeps Swedish; "No
-Swedish needed, but fluent English is required." keeps English):
+Swedish needed, but fluent English is required." keeps English). A
+segment that is nothing but language names and connectors is a list
+continuation: the requirement word before the comma reaches it ("Krav:
+Python, svenska"). A segment with words of its own is a statement of
+its own — no frame crosses the comma into it, and it inherits nothing
+from the segment before unless it opens on a list ("You must speak
+English, Swedish is a plus." keeps English only).
 
 - a fluency/proficiency frame carrying a nine-language name
   ("fluent Swedish", "fluent in German", "flytande svenska",
   "kunskaper i svenska och engelska", "Knowledge of Swedish",
-  "Svenska som modersmål", "i tal och skrift på svenska"). An adjective
-  frame demands a requirement/skill word, a connector or nothing after
-  the name: "Excellent English communication skills" is a requirement,
-  "Excellent German engineering culture" and "a professional French
-  bakery" describe the employer and match nothing;
+  "Svenska som modersmål", "i tal och skrift på svenska");
 - a requirement word beside the name — after it ("Fluent Swedish is
   required", "Norska krävs", "Italian language proficiency is
   required", "Knowledge of Swedish is a must") or before it ("Krav:
@@ -41,10 +43,31 @@ Swedish needed, but fluent English is required." keeps English):
 - a modal + speech verb before the name ("You must speak Swedish", "You
   must be able to communicate in Swedish").
 
+The tail guard: the adjectives that describe things as readily as
+skills (professional, native, excellent) and the frames that read a
+verb or a requirement word into the name — knowledge of, the modal,
+the speech verbs, the requirement words before and after it — demand a
+requirement/skill word, a fluency adverb, a function word, a connector
+or nothing after the name — default deny, because a missed flag beats
+a false one. "Excellent English communication skills" is a requirement;
+"Excellent German engineering culture" and "a professional French
+bakery" describe the employer, and "Knowledge of Swedish law is a must"
+requires the law, not the language: in each, the word after the name is
+a noun the name merely modifies, and no frame lands on it. "fluent",
+"proficient" and "flytande" only ever describe a person's skill, so
+they carry no guard; neither do the fixed phrases (kunskaper i,
+proficiency in, som modersmål, i tal och skrift). Speech verbs are the
+EMPLOYER's own language use — not a requirement — when "vi" is their
+subject, before the verb or after it ("Vi talar svenska på kontoret",
+"Hos oss talar vi svenska"); "ni" reads the same way.
+
 Names joined by and/och (comma lists included) are ALL required; names
-joined by or/eller are NEITHER — "(C1 or above)" is stripped first, so
-"Fluent in German (C1 or above) and English" requires both (the 'or'
-joins levels, not languages). Word boundaries reject compounds
+joined by or/eller are NEITHER, whatever the list's length ("You must
+speak Swedish, German or English" flags nothing). "(C1 or above)" is
+stripped first, so "Fluent in German (C1 or above) and English" requires
+both (the 'or' joins levels, not languages). A skill called a plus or a
+merit is not required ("Knowledge of Swedish is a plus", "Svenska som
+modersmål är meriterande"). Word boundaries reject compounds
 ("a Swedish-speaking team" matches nothing). Citizenship/clearance
 wording is part B's gate, never read as a language requirement here
 ("svenskt medborgarskap krävs" would otherwise double-flag the same ad
@@ -109,79 +132,137 @@ _TOKENS = "|".join(
 _LANG = rf"(?<![\w-])({_TOKENS})(?![\w-])"
 _LANG_PATTERN = re.compile(_LANG, re.I)
 
-# What may directly follow the language name in an adjective frame (see
-# _FRAMES): a requirement or skill word, a connector, a preposition (a
-# function word keeps describing the applicant's skill — "fluent in
-# German with extensive experience"), or nothing at all. A content noun
-# ("bakery", "engineering") is the employer-attribute shape and is
-# denied by omission.
+# What may directly follow the language name in a guarded frame (see
+# _FRAMES): a requirement or skill word (the skill, or the person who has
+# it: speaker, writing, grammar), a fluency adverb, a connector, a
+# function word (a preposition or conjunction keeps describing the
+# applicant's skill — "fluent in German with extensive experience", "must
+# speak Swedish when meeting customers"), or nothing at all — a closing
+# HTML tag, a slash or an ampersand between names included. Any other
+# noun ("bakery", "engineering", "law", "kunder") is a thing the name
+# merely MODIFIES, and is denied by omission.
 _SKILL_TAIL = (
     r"(?:is|are|was|were|be|been|being|required|needed|must|krävs|krav"
     r"|är|communication|communications|skill|skills|language|languages"
-    r"|proficiency|verbal|written|speaking|spoken|and|or|och|eller"
-    r"|samt|i|på|with|in|at|for|to|of|on|as|med|inom|för|av|när|till)\b"
+    r"|proficiency|verbal|written|speaking|spoken"
+    r"|speaker|speakers|writer|writers|writing|oral|reading|level|knowledge"
+    r"|fluency|comprehension|grammar|vocabulary|mother"
+    r"|flytande|obehindrat|muntligt|skriftligt|väl|bra"
+    r"|fluently|confidently|well|daily"
+    r"|and|or|och|eller|samt|i|på|with|in|at|for|to|of|on|as|med|inom|för"
+    r"|av|när|till|varje|when|while|during|if|without|every|both)\b"
 )
-_ADJ_TAIL = rf"(?=\s*(?:{_SKILL_TAIL}|$|[,.;:!?]))"
+# An HTML tag directly after the name is "nothing follows". Its body is
+# bounded on purpose: on malformed markup (a '<' that no '>' closes) the
+# guard then costs a fixed scan per name instead of a scan to the end
+# of the text — which is quadratic on a hostile description.
+_TAG_SKIP = r"(?:</?[a-zA-Z][^>]{0,300}>\s*)*"
+_ADJ_TAIL = rf"(?=\s*{_TAG_SKIP}(?:{_SKILL_TAIL}|$|[,.;:!?/&+]))"
 
 # Requirement frames. Group 1 of each match is the language token, so a
 # frame hit marks exactly the mention it frames (a mention the run
 # inherits from is marked via its and-joined sibling, below).
 _FRAMES = [
-    # fluency/proficiency frames carrying the name. The tail guard
-    # (_ADJ_TAIL) is what separates "Excellent English communication
-    # skills" (a requirement on the applicant) from "Excellent German
-    # engineering culture" and "a professional French bakery" (the same
-    # adjective describing the EMPLOYER): the word right after the
-    # language name must be a requirement/skill word, a connector, or
-    # nothing — default deny, because a missed flag beats a false one.
+    # fluency adjectives carrying the name. They only ever describe a
+    # person's skill, so whatever follows is left alone — the first
+    # version's behaviour ("fluent Swedish speaker", "flytande svenska
+    # muntligt och skriftligt").
+    re.compile(rf"(?:fluent|proficient)\s+(?:in\s+)?{_LANG}", re.I),
+    re.compile(rf"flytande\s+(?:i\s+)?{_LANG}", re.I),
+    # the adjectives that describe things as readily as skills. The tail
+    # guard (_ADJ_TAIL) is what separates "Excellent English
+    # communication skills" (a requirement on the applicant) from
+    # "Excellent German engineering culture" and "a professional French
+    # bakery" (the same adjective describing the EMPLOYER).
     re.compile(
-        rf"(?:fluent|proficient|professional|native|excellent)\s+"
+        rf"(?:professional|native|excellent)\s+"
         rf"(?:in\s+)?{_LANG}{_ADJ_TAIL}", re.I),
-    re.compile(rf"flytande\s+(?:i\s+)?{_LANG}{_ADJ_TAIL}", re.I),
     re.compile(rf"(?:kunskaper|kunnighet)\s+i\s+{_LANG}", re.I),
-    re.compile(rf"knowledge\s+of\s+{_LANG}", re.I),
+    re.compile(rf"knowledge\s+of\s+{_LANG}{_ADJ_TAIL}", re.I),
     re.compile(rf"proficiency\s+in\s+{_LANG}", re.I),
     # mother tongue ("Svenska som modersmål")
     re.compile(rf"{_LANG}\s+som\s+modersmål", re.I),
     # "Du uttrycker dig väl i tal och skrift på svenska"
     re.compile(rf"i\s+tal\s+och\s+skrift\s+(?:på\s+)?{_LANG}", re.I),
     # "You must speak Swedish", "You must be able to communicate in
-    # Swedish" — the modal + a speech/communication verb is the requirement
+    # Swedish" — the modal + a speech/communication verb is the
+    # requirement; guarded, so "must understand German engineering
+    # standards" names standards, not German
     re.compile(
         rf"(?:must|should)\s+(?:be\s+able\s+to\s+)?"
         rf"(?:speak|write|read|understand|converse"
-        rf"|communicate(?:\s+in)?)\s+(?:in\s+|på\s+)?{_LANG}", re.I),
+        rf"|communicate(?:\s+in)?)\s+(?:in\s+|på\s+)?{_LANG}{_ADJ_TAIL}",
+        re.I),
     # a requirement word right AFTER the name ("Fluent Swedish is
     # required", "Italian language proficiency is required" — up to
     # three words may sit between — "Norska krävs", "är ett krav",
-    # "Knowledge of Swedish is a must")
+    # "Knowledge of Swedish is a must"). The guard keeps it a
+    # requirement about the LANGUAGE: when another noun follows the
+    # name, that noun is what the sentence is about ("Our Swedish
+    # office must be on-site", "the Swedish team must sign off").
     re.compile(
-        rf"{_LANG}(?:\s+\w+){{0,3}}\s+"
+        rf"{_LANG}{_ADJ_TAIL}(?:\s+\w+){{0,3}}\s+"
         rf"(?:is\s+|are\s+|är\s+ett\s+|är\s+|ett\s+)?"
         rf"(?:required|needed|must|krävs|krav)(?![\w-])", re.I),
     # a requirement word right BEFORE the name ("Krav: svenska",
     # "Du behärskar svenska", "Kräver svenska", "Requires: Italian",
-    # "Required: German", "Du talar och skriver svenska")
+    # "Required: German")
     re.compile(
         rf"(?:krav|kräver|krävs|behärskar|behov\s+av"
-        rf"|require(?:s|d)?|requirement"
-        rf"|talar|tala|pratar|prata|skriver|skriva|kommunicerar"
-        rf"|kommunicera)(?![\w-])[^.\n]{{0,20}}{_LANG}", re.I),
+        rf"|require(?:s|d)?|requirement)(?![\w-])[^.\n]{{0,20}}"
+        rf"{_LANG}{_ADJ_TAIL}", re.I),
+    # a speech verb before the name ("Du talar och skriver svenska",
+    # "Talar och skriver obehindrat på svenska") — never in the
+    # employer's own voice: "vi"/"ni" is the subject whether it stands
+    # before the verb or, in a sentence opening on an adverbial, after it
+    # ("Vi talar svenska på kontoret", "Hos oss talar vi svenska"). And
+    # guarded: "svenska artiklar", "svenska kunder" are things written
+    # and met, not the language skill
+    re.compile(
+        rf"(?<!\b[vn]i\s)"
+        rf"(?:talar|tala|pratar|prata|skriver|skriva|kommunicerar"
+        rf"|kommunicera)(?![\w-])(?!\s+[vn]i\b)[^.\n]{{0,20}}"
+        rf"{_LANG}{_ADJ_TAIL}", re.I),
 ]
+
+# An optional skill is not a requirement: the marker sits right after the
+# name (up to three words, as in the after-frame above). Group 1 is the
+# language token. Markers BEFORE the name ("a bonus if you speak …") are
+# not read — a missed flag beats a false one.
+_OPTIONAL_AFTER_RE = re.compile(
+    rf"{_LANG}(?:\s+\w+){{0,3}}\s+(?:(?:is|are|är)\s+)?(?:an?\s+)?"
+    rf"(?:\w+\s+){{0,2}}"
+    rf"(?:plus|advantage|asset|merit\w*|meriterande|fördel|preferred"
+    rf"|desirable|helpful|beneficial|useful|önskv\w*|optional)(?![\w-])",
+    re.I)
+
+# A comma segment that is nothing but language names and connectors
+# ("svenska", " Italian and Dutch", "German or English") — a list item.
+_BARE_ITEM_RE = re.compile(
+    rf"^[\s(]*(?:(?:and|or|och|eller|samt|&|/|\+)\s*)?"
+    rf"{_LANG}(?:\s*(?:and|or|och|eller|samt|&|/|\+)\s*{_LANG})*"
+    rf"\s*[.!?:;]*$", re.I)
+
+# A language name that opens on a list — a connector (or an HTML tag,
+# then a connector) follows it directly ("Italian and Dutch are …").
+_CONNECTOR_AFTER_RE = re.compile(
+    rf"\s*{_TAG_SKIP}(?:(?:and|or|och|eller|samt)(?![\w-])|[&/+])", re.I)
 
 # A clause carrying one of these does NOT state a language requirement.
 # Same shape as the eligibility negation (round-2 finding 3): the
 # negator may sit up to 40 characters before the requirement word, and
-# the two Swedish post-negations are their own alternatives. Every word
+# the Swedish post-negations are their own alternatives. Every word
 # that acts as a requirement marker in _FRAMES appears here too, so a
 # negated phrasing is never read as a requirement ("Swedish is not a
-# must", "No knowledge of Swedish is needed").
+# must", "No knowledge of Swedish is needed", "Svenska som modersmål
+# behövs inte", "Swedish must not be a barrier").
 _NEGATION_RE = re.compile(
     r"(?i)\b(?:not|no|without|inte|ej|utan|ingen|inget|inga)\b[^.\n]{0,40}"
     r"(?:required|needed|necessary|must|knowledge|krav|krävs|kräver"
     r"|behärskar|kunskaper|kunnighet|flytande|fluent|proficient)"
     r"|required[^.\n]{0,20}\bnot\b"
-    r"|kräver\s+inte|krävs\s+inte",
+    r"|must\s+not\b"
+    r"|(?:kräver|krävs|behövs)\s+(?:inte|ej)",
 )
 
 # The mirror half: a negator sitting just before the MENTION it negates
@@ -206,13 +287,11 @@ _CITIZENSHIP_RE = re.compile(
 # Document requirements are not language requirements either (PR #200
 # review U-3): "Swedish work permit required", "Svenskt körkort krävs"
 # and "a valid Swedish driver's license is required" put the nationality
-# adjective on a PIECE OF PAPER. Blocked per comma segment, like the
-# citizenship shield, so a document clause beside a real requirement
-# clause does not cost the requirement.
-_DOCUMENT_RE = re.compile(
-    r"(?i)(?<![\w-])(?:permits?|licen[cs]es?|körkort|passport)"
-    r"(?![\w-])",
-)
+# adjective on a PIECE OF PAPER. They need no regex of their own — the
+# tail guard denies them, because the word after the name is the
+# document ("work", "driving"), not a skill word. Shielding the whole
+# segment instead would cost a real requirement beside the document
+# ("Krav: körkort och flytande svenska").
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
 _CLAUSE_SPLIT = re.compile(r"[;–—]| - ")
@@ -255,71 +334,125 @@ def required_languages(description: Optional[str]) -> List[Tuple[str, str]]:
             # A negation kills only the requirement it is ABOUT, so the
             # clause is scanned one COMMA SEGMENT at a time ("Fluent
             # Swedish is required, no prior experience needed." keeps
-            # Swedish). Frames never cross a segment either — a negated
-            # segment must not push its requirement word across the
-            # comma onto the next language. Segments still form ONE
-            # mention list for the run/either-or logic below, so a
-            # comma-split and-list stays one list.
-            mentions: List[Tuple[int, int, str]] = []
-            framed = set()
-            blocked = set()
+            # Swedish). A list item — nothing but language names and
+            # connectors, or no language at all — is read together with
+            # the segments before it, so a requirement word reaches across
+            # the comma ("Krav: Python, svenska"). A statement about a
+            # language (a name with words of its own) or a negated
+            # segment stands alone: no frame crosses the comma into it,
+            # so a negated segment never pushes its requirement word onto
+            # the next language. Segments still form ONE mention list for
+            # the run/either-or logic below, so a comma-split and-list
+            # stays one list.
+            # Each unit: the offset of its first segment, its segments,
+            # and whether it holds a language name at all.
+            units: List[List] = []
+            unit_item: List[bool] = []  # per unit: list item / statement
+            prev_statement = False  # last unit is a statement about a language
+            prev_blocked = False    # last unit is negated / part B's wording
             offset = 0
             for segment in flat.split(","):
-                if segment.strip():
-                    local = [
-                        (offset + m.start(), offset + m.end(),
-                         _WORD_TO_NAME[m.group(1).lower()])
-                        for m in _LANG_PATTERN.finditer(segment)
-                    ]
-                    first = len(mentions)
-                    mentions.extend(local)
-                    if (_NEGATION_RE.search(segment)
-                            or _CITIZENSHIP_RE.search(segment)
-                            or _DOCUMENT_RE.search(segment)):
-                        # negated / part B's wording / a document
-                        # requirement: nothing this segment says about a
-                        # language is a language requirement
-                        blocked.update(range(first, len(mentions)))
+                text = segment.strip()
+                if text:
+                    negated = bool(_NEGATION_RE.search(segment)
+                                   or _CITIZENSHIP_RE.search(segment))
+                    has_lang = bool(_LANG_PATTERN.search(segment))
+                    # a list item: names and connectors only, or no language
+                    # at all ("Krav: Python, SQL, svenska")
+                    item = bool(_BARE_ITEM_RE.match(text) or not has_lang)
+                    if item and not negated and units and not prev_statement \
+                            and not prev_blocked:
+                        units[-1][1].append(segment)
+                        units[-1][2] = units[-1][2] or has_lang
                     else:
-                        for k, (start, _e, _n) in enumerate(local):
-                            prefix = segment[:start - offset][-_NEGATOR_WINDOW:]
-                            if _NEGATOR_BEFORE_RE.search(prefix):
-                                blocked.add(first + k)
-                        by_start = {start: first + k
-                                    for k, (start, _e, _n) in
-                                    enumerate(local)}
-                        for frame in _FRAMES:
-                            for m in frame.finditer(segment):
-                                index = by_start.get(offset + m.start(1))
-                                if index is not None:
-                                    framed.add(index)
+                        units.append([offset, [segment], has_lang])
+                        unit_item.append(item)
+                        prev_statement = not item
+                    prev_blocked = negated
                 offset += len(segment) + 1
+            mentions: List[Tuple[int, int, str]] = []
+            unit_of: List[int] = []  # the comma segment each mention sits in
+            framed = set()
+            optional = set()
+            blocked = set()
+            for unit_id, (unit_start, segments, has_lang) in enumerate(units):
+                if not has_lang:
+                    continue  # nothing here to frame, block or require
+                unit = ",".join(segments)
+                local = [
+                    (unit_start + m.start(), unit_start + m.end(),
+                     _WORD_TO_NAME[m.group(1).lower()])
+                    for m in _LANG_PATTERN.finditer(unit)
+                ]
+                first = len(mentions)
+                mentions.extend(local)
+                unit_of.extend([unit_id] * len(local))
+                if (_NEGATION_RE.search(unit)
+                        or _CITIZENSHIP_RE.search(unit)):
+                    # negated / part B's wording: nothing this segment
+                    # says about a language is a language requirement
+                    blocked.update(range(first, len(mentions)))
+                    continue
+                by_start = {start: first + k
+                            for k, (start, _e, _n) in enumerate(local)}
+                for k, (start, _e, _n) in enumerate(local):
+                    prefix = unit[:start - unit_start][-_NEGATOR_WINDOW:]
+                    if _NEGATOR_BEFORE_RE.search(prefix):
+                        blocked.add(first + k)
+                for frame in _FRAMES:
+                    for m in frame.finditer(unit):
+                        index = by_start.get(unit_start + m.start(1))
+                        if index is not None:
+                            framed.add(index)
+                for m in _OPTIONAL_AFTER_RE.finditer(unit):
+                    index = by_start.get(unit_start + m.start(1))
+                    if index is not None:
+                        optional.add(index)
             if not mentions:
                 continue
-            # Either/or: two mentions joined by or/eller are poisoned
-            # BOTH sides ("Fluent German or English is required" flags
-            # neither — an or between languages outranks any frame).
-            poisoned = set(blocked)
-            for i in range(1, len(mentions)):
-                joiner = flat[mentions[i - 1][1]:mentions[i][0]]
-                if _EITHER_RE.search(joiner):
-                    poisoned.add(i - 1)
-                    poisoned.add(i)
             # Remaining mentions form runs of and-joined siblings; a run
             # with ANY framed member requires ALL of its members ("Goda
             # kunskaper i svenska och engelska" — the frame lands on the
             # first name, the second inherits it). A joiner carrying
-            # other words starts a NEW run: no inheritance.
+            # other words starts a NEW run: no inheritance. Across a
+            # comma, a name inherits only into a list item or into a
+            # statement that opens on a list of its own ("Fluent German,
+            # Italian and Dutch are essential") — never into a statement
+            # that makes the language its own subject ("You must speak
+            # English, Swedish customers are based in Berlin").
             runs: List[List[int]] = []
             for i in range(len(mentions)):
-                if i in poisoned:
-                    continue  # either/or side — never required
+                if i in blocked:
+                    continue  # negated / part B's wording — never required
                 if runs and runs[-1][-1] == i - 1 and _connector_only(
-                        flat[mentions[i - 1][1]:mentions[i][0]]):
+                        flat[mentions[i - 1][1]:mentions[i][0]]) and (
+                        unit_of[i] == unit_of[i - 1]
+                        or unit_item[unit_of[i]]
+                        or _CONNECTOR_AFTER_RE.match(flat, mentions[i][1])):
                     runs[-1].append(i)
                 else:
                     runs.append([i])
+            # Either/or: two mentions joined by or/eller are poisoned
+            # BOTH sides ("Fluent German or English is required" flags
+            # neither — an or between languages outranks any frame), and
+            # each takes its whole and-list with it: a three-item list
+            # ("You must speak Swedish, German or English") flags nothing
+            # either, not even the item the frame landed on. A run is
+            # marked once, however many 'or's it holds.
+            run_of = {i: k for k, run in enumerate(runs) for i in run}
+            poisoned_runs = set()
+            for i in range(1, len(mentions)):
+                if i - 1 in run_of and i in run_of and _EITHER_RE.search(
+                        flat[mentions[i - 1][1]:mentions[i][0]]):
+                    poisoned_runs.update((run_of[i - 1], run_of[i]))
+            poisoned = set(blocked)
+            for k in poisoned_runs:
+                poisoned.update(runs[k])
             for run in runs:
+                if any(i in poisoned for i in run):
+                    continue  # either/or list — never required
+                if any(i in optional for i in run):
+                    continue  # a plus for one name is a plus for its list
                 if any(i in framed for i in run):
                     for i in run:
                         found.setdefault(mentions[i][2], sentence)
