@@ -578,7 +578,7 @@ def test_review_attack_not_required(description):
     assert required_languages(description) == []
 
 
-# ── PR #201 review, round 1 — hostile input ────────────────────────────
+# ── PR #201 review, round 1 — hostile input ─────────────────────────────
 # The detector runs when matches are READ, on text that has no length
 # limit and that a user can paste into a manual job.
 
@@ -614,3 +614,122 @@ def test_review_linear_on_hostile_input(description, expected):
         f"the detector took {elapsed:.3f}s on {len(description)} "
         f"characters (budget {budget}s) — it is not linear")
     assert found == expected
+
+
+# ── PR #201 review, round 2 ─────────────────────────────────────────────
+# Six problems the round-1 fix introduced or left, all reproduced on its
+# commit. Every row is an invented sentence.
+
+#: (description, expected required_languages names, in order)
+_ROUND2_REQUIRED_ROWS = [
+    # an optional marker reached back over a required language
+    ("Svenska krävs och engelska är meriterande.", ["Swedish"]),
+    ("Flytande svenska krävs och engelska är ett plus.", ["Swedish"]),
+    ("Fluent Swedish required and English is preferred.", ["Swedish"]),
+    ("Fluent Swedish and relevant experience is preferred.", ["Swedish"]),
+    # a requirement word beside the name carries no tail guard
+    ("Svenska språket krävs.", ["Swedish"]),
+    ("Krav: svenska C1.", ["Swedish"]),
+    ("Swedish B2 level required.", ["Swedish"]),
+    ("Du behärskar svenska språket.", ["Swedish"]),
+    ("Du behärskar svenska mycket bra.", ["Swedish"]),
+    ("Swedish strictly required.", ["Swedish"]),
+    ("Kräver goda svenska språkkunskaper.", ["Swedish"]),
+    ("Swedish native speaker required.", ["Swedish"]),
+    # an 'or' takes the bare-comma list behind it, not a name joined by
+    # 'and'
+    ("Fluent English and Swedish or Norwegian is required.", ["English"]),
+    ("Flytande engelska och svenska eller norska.", ["English"]),
+    # the speech verb follows 'som': the applicant's own statement
+    ("Vi söker dig som talar svenska.", ["Swedish"]),
+    # an empty comma segment keeps its place
+    ("Krav: Java,, svenska och engelska.", ["Swedish", "English"]),
+]
+
+#: descriptions that state NO language requirement
+_ROUND2_NOT_REQUIRED = [
+    # the nationality adjective sits on a document, alone or beside
+    # another issuer
+    "Requires a Swedish or EU driving licence.",
+    "Requires Swedish/EU work permit.",
+    "Krav: Swedish or EU passport.",
+    "A valid Swedish or EU licence is required.",
+    # a speech verb whose subject is someone else
+    "Våra kunder talar svenska.",
+    "Teamet talar svenska på kontoret.",
+    "Vi talar och skriver svenska.",
+]
+
+
+@pytest.mark.parametrize("description, expected", _ROUND2_REQUIRED_ROWS)
+def test_round_2_required(description, expected):
+    """A requirement the round-1 fix lost is detected again — exactly that
+    language."""
+    from app.services.language_requirement import required_languages
+
+    assert [name for name, _sentence in required_languages(description)] \
+        == expected
+
+
+@pytest.mark.parametrize(
+    "description", _ROUND2_NOT_REQUIRED,
+    ids=[f"not-required[{d}]" for d in _ROUND2_NOT_REQUIRED])
+def test_round_2_not_required(description):
+    """Wording the round-1 fix raised a flag for states no requirement."""
+    from app.services.language_requirement import required_languages
+
+    assert required_languages(description) == []
+
+
+# ── PR #201 review, round 2 — decisions on the report ───────────────────
+# Rows agreed with the review after the six above: each addition to the
+# speech-verb rule, the one word added to the guard, and the rest of the
+# round-1 comma finding. All invented.
+
+#: (description, expected required_languages names, in order)
+_ROUND2_AGREED_ROWS = [
+    # a modal or 'du' verb before the speech verb
+    ("Du ska kunna tala svenska.", ["Swedish"]),
+    ("Du behöver tala svenska.", ["Swedish"]),
+    ("Du förväntas tala svenska.", ["Swedish"]),
+    # 'språket' after the name is still the language
+    ("Du talar svenska språket flytande.", ["Swedish"]),
+    # a negator in an earlier list item is about that item
+    ("Krav: Python, no PHP, svenska.", ["Swedish"]),
+    ("Krav: utan anmärkning, svenska.", ["Swedish"]),
+    # a verb joined by 'och' speaks with the verb before it: the second
+    # verb reaches the name when the first is too far from it
+    ("Pratar och skriver obehindrat på tyska och franska.",
+     ["German", "French"]),
+    # no connector or requirement word between the name and an optional
+    # marker that has no copula of its own
+    ("Fluent Swedish required but German preferred.", ["Swedish"]),
+    ("Svenska krävs men engelska meriterande.", ["Swedish"]),
+    # a fluency adverb after the name, behind a speech verb
+    ("Du talar svenska bra.", ["Swedish"]),
+]
+
+#: descriptions that state NO language requirement
+_ROUND2_AGREED_NOT_REQUIRED = [
+    # an alternative never hands its frame to the rest of its list
+    "Knowledge of Swedish or Finnish and English.",
+]
+
+
+@pytest.mark.parametrize("description, expected", _ROUND2_AGREED_ROWS)
+def test_round_2_agreed(description, expected):
+    """A requirement phrasing agreed with the review returns exactly the
+    languages it requires."""
+    from app.services.language_requirement import required_languages
+
+    assert [name for name, _sentence in required_languages(description)] \
+        == expected
+
+
+@pytest.mark.parametrize("description", _ROUND2_AGREED_NOT_REQUIRED)
+def test_round_2_agreed_not_required(description):
+    """Wording agreed with the review to state no requirement flags
+    nothing."""
+    from app.services.language_requirement import required_languages
+
+    assert required_languages(description) == []
