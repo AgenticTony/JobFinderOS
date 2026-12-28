@@ -71,8 +71,10 @@ so "Fluent in German (C1 or above) and English" requires both (the 'or'
 joins levels, not languages). A skill called a plus or a merit is not
 required, its and-list with it ("Fluent Swedish and English is a plus"),
 unless a connector or a requirement word separates the marker from the
-name ("Svenska krävs och engelska är meriterande" keeps Swedish). Word
-boundaries reject compounds ("a Swedish-speaking team" matches nothing).
+name ("Svenska krävs och engelska är meriterande" keeps Swedish). 'plus'
+counts only with its article: a bare 'plus' joins names like 'and'
+("Fluent English plus Swedish required" requires both). Word boundaries
+reject compounds ("a Swedish-speaking team" matches nothing).
 
 Citizenship/clearance wording is part B's gate, never read as a language
 requirement here ("svenskt medborgarskap krävs" would otherwise
@@ -245,12 +247,14 @@ _JOINED_BY_OCH_RE = re.compile(r"\boch\s+$", re.I)
 _SPEECH_VERB_RE = re.compile(rf"(?<![\w-]){_SPEECH_VERB}(?![\w-])", re.I)
 
 # An optional skill (module docstring). Group 1 is the language token.
-# Markers BEFORE the name ("a bonus if you speak …") are not read: a
-# missed flag beats a false one.
+# 'plus' counts only with its article: a bare 'plus' between two names is
+# the conjunction. Markers BEFORE the name ("a bonus if you speak …") are
+# not read: a missed flag beats a false one.
 _OPTIONAL_AFTER_RE = re.compile(
     rf"{_LANG}(?:\s+(?!(?:and|och|samt|but|men|required|needed|must"
     rf"|krävs|krav)(?![\w-]))\w+){{0,3}}\s+"
-    rf"(?:plus|advantage|asset|merit\w*|meriterande|fördel|preferred"
+    rf"(?:(?:an?|ett|en)(?:\s+\w+){{0,2}}\s+plus|advantage|asset"
+    rf"|merit\w*|meriterande|fördel|preferred"
     rf"|desirable|helpful|beneficial|useful|önskv\w*|optional)(?![\w-])",
     re.I)
 

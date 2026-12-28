@@ -733,3 +733,46 @@ def test_round_2_agreed_not_required(description):
     from app.services.language_requirement import required_languages
 
     assert required_languages(description) == []
+
+
+# ── PR #201 review, round 3 ────────────────────────────────────────────
+# One finding after round 2, fixed on the owner's decision: a bare 'plus'
+# between two names is the conjunction ("English plus Swedish"), and only
+# 'plus' with its article ("a plus", "ett plus") is the optional marker.
+# All invented.
+
+#: (description, expected required_languages names, in order) — what the
+#: first version detected, unchanged
+_PLUS_REQUIRED_ROWS = [
+    ("Fluent English plus Swedish required.", ["English", "Swedish"]),
+    ("Krav: svenska plus engelska.", ["Swedish", "English"]),
+    ("Flytande svenska plus B-körkort.", ["Swedish"]),
+]
+
+#: descriptions that state NO language requirement — 'plus' with its
+#: article is still the optional marker
+_PLUS_NOT_REQUIRED = [
+    "Fluent Swedish is a strong plus.",
+    "Flytande svenska är ett plus.",
+]
+
+
+@pytest.mark.parametrize("description, expected", _PLUS_REQUIRED_ROWS)
+def test_round_3_plus_is_a_conjunction(description, expected):
+    """A bare 'plus' joining names makes them ALL required, as in the
+    first version."""
+    from app.services.language_requirement import required_languages
+
+    assert [name for name, _sentence in required_languages(description)] \
+        == expected
+
+
+@pytest.mark.parametrize(
+    "description", _PLUS_NOT_REQUIRED,
+    ids=[f"not-required[{d}]" for d in _PLUS_NOT_REQUIRED])
+def test_round_3_plus_with_article_is_optional(description):
+    """'plus' with its article — a word may sit between — still marks an
+    optional skill."""
+    from app.services.language_requirement import required_languages
+
+    assert required_languages(description) == []
