@@ -7,7 +7,6 @@ from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_authenticated_user
-from app.api.v1.matches import _caller_languages
 from app.core.config import settings
 from app.core.database import SessionLocal, get_db, release_transaction
 from app.core.ratelimit import enforce
@@ -15,6 +14,7 @@ from app.crud import get_stats, list_scrape_runs
 from app.models import MatchResult, User
 from app.schemas.match import MatchWithJobResponse
 from app.schemas.pipeline import PipelineRunRequest, PipelineRunResponse, ScrapeSummary
+from app.services.language_requirement import caller_languages
 from app.services.pipeline import run_pipeline
 from app.services.scrapers import SCRAPER_REGISTRY
 from app.services.worker import claim_hunt, release_hunt, renew_hunt
@@ -123,15 +123,18 @@ async def run(
         else []
     )
 
+    # WO-19 part C: the same read-time language note the matches
+    # endpoints carry. The caller's languages are resolved ONCE, before
+    # the comprehension — one profile read per request however many
+    # cards the response carries (PR #200 review U-2).
+    user_languages = caller_languages(db, user)
+
     return PipelineRunResponse(
         scrape=[ScrapeSummary(**s) for s in summary["scrape"]],
         match=summary.get("match"),
-        # WO-19 part C: the same read-time language note the matches
-        # endpoints carry, from the caller's active profile (read once
-        # per request — same helper, same rule).
         top_matches=[
             MatchWithJobResponse.from_orm_match(
-                m, user_languages=_caller_languages(db, user))
+                m, user_languages=user_languages)
             for m in top
         ],
     )

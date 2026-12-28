@@ -12,22 +12,12 @@ from app.core.ratelimit import enforce
 from app.crud import get_match, list_matches, set_match_decision
 from app.models import User
 from app.schemas.match import MatchDecision, MatchResponse, MatchWithJobResponse
+from app.services.language_requirement import caller_languages
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 VALID_TIERS = {"excellent_match", "good_match", "stretch", "poor_match"}
-
-
-def _caller_languages(db: Session, user: User) -> list:
-    """WO-19 part C: the caller's declared languages, read from the
-    ACTIVE profile ONCE per request (no profile means an empty list).
-    Feeds the read-time language-requirement note only."""
-    from app.schemas.common import parse_json_list
-    from app.services.cv_service import get_active_profile
-
-    profile = get_active_profile(db, user_id=user.id)
-    return parse_json_list(profile.languages) if profile else []
 
 
 @router.get("/", response_model=list[MatchWithJobResponse])
@@ -46,7 +36,7 @@ async def get_matches(
     matches = list_matches(
         db, tier, recommendation, min_score, pending_only, limit, offset, user_id=user.id
     )
-    user_languages = _caller_languages(db, user)
+    user_languages = caller_languages(db, user)
     return [
         MatchWithJobResponse.from_orm_match(m, user_languages=user_languages)
         for m in matches
@@ -63,7 +53,7 @@ async def get_match_detail(
     if not match:
         raise HTTPException(status_code=404, detail="Match not found")
     owns_or_404(match.user_id, user, "Match")
-    user_languages = _caller_languages(db, user)
+    user_languages = caller_languages(db, user)
     return MatchWithJobResponse.from_orm_match(
         match, user_languages=user_languages)
 
