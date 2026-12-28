@@ -57,9 +57,23 @@ class MatchResponse(BaseModel):
 
 class MatchWithJobResponse(MatchResponse):
     job: Optional[JobResponse] = None
+    # WO-19 part C: read-time language-requirement note. Computed from
+    # the caller's active profile when the row is read, never stored —
+    # declaring the language clears it on the next read, no re-run. Null
+    # when user_languages is not supplied (no profile read) or when the
+    # gate has nothing to say.
+    language_note: Optional[str] = None
 
     @classmethod
-    def from_orm_match(cls, m) -> "MatchWithJobResponse":
+    def from_orm_match(cls, m, user_languages=None) -> "MatchWithJobResponse":
         base = MatchResponse.from_orm_match(m)
         job = JobResponse.from_orm_job(m.job) if m.job else None
-        return cls(**base.model_dump(), job=job)
+        note = None
+        if user_languages is not None:
+            from app.services.language_requirement import (
+                language_requirement_note,
+            )
+
+            note = language_requirement_note(
+                (m.job.description if m.job else "") or "", user_languages)
+        return cls(**base.model_dump(), job=job, language_note=note)

@@ -148,6 +148,19 @@ export default function MatchCard({ match, onDecision, onPrepare, onReview, prep
                 {t.rightsUnverified}
               </span>
             )}
+            {/* WO-19 part C: the posting requires a language the profile
+                doesn't declare — flagged, never dropped. Same amber chip
+                shape as the unverified eligibility flag; the note (which
+                languages, the requiring sentence, the profile's list) is
+                the title. Null whenever nothing needs flagging. */}
+            {match.language_note && (
+              <span
+                className="rounded bg-signal/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-signal"
+                title={match.language_note}
+              >
+                {t.languageRequired}
+              </span>
+            )}
             {postedAgeDays !== null && (
               <span className={cn('num rounded px-1.5 py-0.5', postedStale ? 'bg-bad/10 text-bad' : '')}>
                 {t.posted(postedAgeDays)}

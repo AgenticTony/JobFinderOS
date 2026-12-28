@@ -33,6 +33,10 @@ export interface Match {
   // card); note carries why, null = silent-plain (no chip rendered)
   eligibility?: string | null;
   eligibility_note?: string | null;
+  // WO-19 part C: read-time required-language note — the posting asks
+  // for a language the profile doesn't declare. Computed on read, never
+  // stored: null = nothing to flag.
+  language_note?: string | null;
   tier: Tier;
   reasoning: string | null;
   matched_skills: string[];

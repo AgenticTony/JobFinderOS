@@ -338,6 +338,7 @@ export const consoleEn = {
     matched: (ago: string) => `matched ${ago}`,
     rightsVerified: "work rights verified",
     rightsUnverified: "work rights unverified",
+    languageRequired: "language requirement",
     posted: (days: number) =>
       days === 0 ? "posted today" : `posted ${days}d ago`,
     youHave: "You have",
@@ -761,6 +762,7 @@ export const consoleSv: ConsoleDict = {
     matched: (ago) => `matchad ${ago}`,
     rightsVerified: "arbetstillstånd verifierat",
     rightsUnverified: "arbetstillstånd ej verifierat",
+    languageRequired: "språkkrav",
     posted: (days) =>
       days === 0 ? "publicerad i dag" : `publicerad för ${days} d sedan`,
     youHave: "Du har",

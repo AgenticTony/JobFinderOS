@@ -7,6 +7,7 @@ from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_authenticated_user
+from app.api.v1.matches import _caller_languages
 from app.core.config import settings
 from app.core.database import SessionLocal, get_db, release_transaction
 from app.core.ratelimit import enforce
@@ -125,7 +126,14 @@ async def run(
     return PipelineRunResponse(
         scrape=[ScrapeSummary(**s) for s in summary["scrape"]],
         match=summary.get("match"),
-        top_matches=[MatchWithJobResponse.from_orm_match(m) for m in top],
+        # WO-19 part C: the same read-time language note the matches
+        # endpoints carry, from the caller's active profile (read once
+        # per request — same helper, same rule).
+        top_matches=[
+            MatchWithJobResponse.from_orm_match(
+                m, user_languages=_caller_languages(db, user))
+            for m in top
+        ],
     )
 
 

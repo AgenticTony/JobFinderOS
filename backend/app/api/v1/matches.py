@@ -19,6 +19,17 @@ router = APIRouter()
 VALID_TIERS = {"excellent_match", "good_match", "stretch", "poor_match"}
 
 
+def _caller_languages(db: Session, user: User) -> list:
+    """WO-19 part C: the caller's declared languages, read from the
+    ACTIVE profile ONCE per request (no profile means an empty list).
+    Feeds the read-time language-requirement note only."""
+    from app.schemas.common import parse_json_list
+    from app.services.cv_service import get_active_profile
+
+    profile = get_active_profile(db, user_id=user.id)
+    return parse_json_list(profile.languages) if profile else []
+
+
 @router.get("/", response_model=list[MatchWithJobResponse])
 async def get_matches(
     tier: str | None = None,
@@ -35,7 +46,11 @@ async def get_matches(
     matches = list_matches(
         db, tier, recommendation, min_score, pending_only, limit, offset, user_id=user.id
     )
-    return [MatchWithJobResponse.from_orm_match(m) for m in matches]
+    user_languages = _caller_languages(db, user)
+    return [
+        MatchWithJobResponse.from_orm_match(m, user_languages=user_languages)
+        for m in matches
+    ]
 
 
 @router.get("/{match_id}", response_model=MatchWithJobResponse)
@@ -48,7 +63,9 @@ async def get_match_detail(
     if not match:
         raise HTTPException(status_code=404, detail="Match not found")
     owns_or_404(match.user_id, user, "Match")
-    return MatchWithJobResponse.from_orm_match(match)
+    user_languages = _caller_languages(db, user)
+    return MatchWithJobResponse.from_orm_match(
+        match, user_languages=user_languages)
 
 
 @router.post("/{match_id}/decision", response_model=MatchResponse)
