@@ -24,7 +24,7 @@ import re
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import httpx
 from openai import (
@@ -394,12 +394,16 @@ def _rate_limit_delay(err: RateLimitError, attempt: int) -> float:
 
 # WO-19 part D: JSON string escapes. The trust boundary adds backslashes
 # of its own (<\/job_posting>, <\JobPosting> for a look-alike in the CV)
-# and GLM sometimes copies one into ordinary prose — \_ , \' , \& — which
+# and a reply may carry one in ordinary prose — \_ , \' , \& — which
 # json.loads rejects as "Invalid \escape" and the draft died for (three
 # re-asks, then 'failed') although every character the seeker wrote was
-# present and only the backslash was stray. A reply whose failure names
-# an invalid escape is therefore retried once on a repaired copy, by
-# _loads_repairing_stray_escapes below.
+# present and only the backslash was stray. The model writes invalid
+# JSON escapes itself: in WO-19 A's paid runs, replies on both t2 and
+# t3 carried some, although the tailor prompts contained no backslash.
+# A copied boundary escape is another possible source, not the measured
+# one. A reply whose failure names an invalid escape is therefore
+# retried once on a repaired copy, by _loads_repairing_stray_escapes
+# below.
 
 #: The single characters (after the backslash) that complete a valid JSON
 #: string escape on their own. 'u' is NOT here: \uXXXX needs four hex
@@ -410,6 +414,34 @@ _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 #: The json.JSONDecodeError messages (msg attribute) that name an invalid
 #: string escape — the only failures the repair is allowed to touch.
 _INVALID_ESCAPE_MESSAGES = ("Invalid \\escape", "Invalid \\uXXXX escape")
+
+
+class _ReplyRepair(NamedTuple):
+    """What one _parse_json attempt changed about the text it parsed.
+
+    The counts behind the single structure-only warning: enough to
+    diagnose the malformed reply from the log, never its text.
+
+    Attributes:
+        backslashes: Stray escape backslashes removed from the text.
+        followers: The distinct characters that followed them.
+        controls: Control characters removed from the parsed strings.
+        surrogates: Lone surrogates in the parsed strings, replaced by
+            U+FFFD.
+    """
+
+    backslashes: int
+    followers: List[str]
+    controls: int
+    surrogates: int
+
+    def changed(self) -> bool:
+        """True when anything the warning counts was repaired or cleaned."""
+        return bool(self.backslashes or self.controls or self.surrogates)
+
+
+#: The repair of a reply that needed nothing.
+_NO_REPAIR = _ReplyRepair(0, [], 0, 0)
 
 
 def _repair_invalid_escapes(text: str) -> Tuple[str, int, List[str]]:
@@ -454,34 +486,178 @@ def _repair_invalid_escapes(text: str) -> Tuple[str, int, List[str]]:
     return "".join(out), removed, sorted(followers)
 
 
-def _loads_repairing_stray_escapes(text: str) -> Any:
+def _loads_repairing_stray_escapes(text: str) -> Tuple[Any, _ReplyRepair]:
     r"""json.loads(text, strict=False), retrying once on a repaired copy.
 
     The retry happens only when the failure names an invalid string
     escape ('Invalid \\escape' / 'Invalid \\uXXXX escape'); every other
     malformation — a missing delimiter, an unterminated string, prose
     around the JSON — re-raises the original error so the caller behaves
-    exactly as before part D. The repair itself is logged structure-only:
-    how many backslashes went and which characters followed them.
+    exactly as before part D. A reply that parses has its strings
+    sanitized either way (WO-19 part E).
+
+    Args:
+        text: One candidate reply text (the whole reply, or the
+            outermost-braces extract of it).
+
+    Returns:
+        (parsed value, what this attempt changed) — the value with every
+        string cleaned, and the counts behind the caller's single
+        warning.
+
+    Raises:
+        json.JSONDecodeError: The text did not parse, or parsed only
+            after a repair that still failed — the ORIGINAL error, so
+            the caller sees the same error class it saw before part D.
+            When the failed attempt had repaired backslashes, the error
+            carries them as a ``repair`` attribute: a caller whose last
+            attempt failed still has counts for its one warning.
     """
     try:
-        return json.loads(text, strict=False)
+        value = json.loads(text, strict=False)
+        repair = _NO_REPAIR
     except json.JSONDecodeError as err:
         message = getattr(err, "msg", "") or ""
         if not any(marker in message for marker in _INVALID_ESCAPE_MESSAGES):
             raise
         repaired, removed, followers = _repair_invalid_escapes(text)
-        if removed:
-            logger.warning(
-                "malformed reply repaired for JSON: removed %d stray "
-                "escape backslash(es); characters that followed them: %s",
-                removed,
-                " ".join(f"U+{ord(c):04X}" for c in followers),
-            )
+        repair = _ReplyRepair(removed, followers, 0, 0)
         try:
-            return json.loads(repaired, strict=False)
+            value = json.loads(repaired, strict=False)
         except json.JSONDecodeError:
+            err.repair = repair
             raise err from None
+    value, controls, surrogates = _sanitize_reply_strings(value)
+    if controls or surrogates:
+        repair = repair._replace(controls=controls, surrogates=surrogates)
+    return value, repair
+
+
+def _log_reply_repair(repair: Optional[_ReplyRepair]) -> None:
+    """Log the ONE structure-only warning a _parse_json call may emit.
+
+    Part D's backslash phrasing with part E's two counts appended; the
+    code points of the characters that followed the removed backslashes,
+    or the word 'none' when there were none. Never the reply's text —
+    the repo's privacy rule.
+
+    Args:
+        repair: What the attempt that produced the returned result
+            changed; None or an unchanged reply logs nothing.
+    """
+    if repair is None or not repair.changed():
+        return
+    followers = " ".join(f"U+{ord(c):04X}" for c in repair.followers) or "none"
+    logger.warning(
+        "malformed reply repaired for JSON: removed %d stray escape "
+        "backslash(es); characters that followed them: %s; removed %d "
+        "control character(s); replaced %d lone surrogate(s)",
+        repair.backslashes, followers, repair.controls, repair.surrogates,
+    )
+
+
+#: WO-19 part E: characters a parsed reply string may not carry into the
+#: documents and rows downstream. A C0 control character other than tab,
+#: line feed and carriage return eats the letter beside it when the text
+#: is rendered; DEL (U+007F) behaves the same; a lone surrogate cannot be
+#: encoded as UTF-8 at all — it breaks the PDF build and the database
+#: write. Parsing alone never keeps them out: strict=False admits raw
+#: control characters inside string values, and a \uXXXX escape decodes
+#: to a lone surrogate happily.
+_CONTROL_CHARS_TO_REMOVE = frozenset(
+    chr(code) for code in
+    list(range(0x00, 0x09)) + [0x0B, 0x0C] + list(range(0x0E, 0x20)) + [0x7F]
+)
+
+#: Where a string may still hide one: controls to remove or any surrogate.
+_UNPUBLISHABLE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
+
+
+def _clean_reply_string(text: str) -> Tuple[str, int, int]:
+    """Take out of one parsed string what breaks a letter, a PDF or a
+    database write.
+
+    Control characters other than tab, line feed and carriage return are
+    REMOVED (the character was never content the seeker wrote). A lone
+    surrogate is REPLACED by U+FFFD — removal would join the letters
+    around a character the model did emit, and the replacement marks the
+    spot instead. A surrogate pair that together names one code point is
+    combined into that code point (json.loads already combines the
+    \\uXXXX escape form; a raw pair in the reply text reaches here
+    uncombined and is not UTF-8 encodable either).
+
+    Args:
+        text: One string from a parsed reply.
+
+    Returns:
+        (cleaned text, control characters removed, lone surrogates
+        replaced). A combined valid pair counts as neither.
+    """
+    if not _UNPUBLISHABLE.search(text):
+        return text, 0, 0
+    out = []
+    removed_controls = 0
+    replaced_surrogates = 0
+    i = 0
+    length = len(text)
+    while i < length:
+        char = text[i]
+        code = ord(char)
+        if 0xD800 <= code <= 0xDBFF and i + 1 < length \
+                and 0xDC00 <= ord(text[i + 1]) <= 0xDFFF:
+            out.append(chr(0x10000 + (code - 0xD800) * 0x400
+                           + (ord(text[i + 1]) - 0xDC00)))
+            i += 2
+            continue
+        if 0xD800 <= code <= 0xDFFF:
+            out.append("�")
+            replaced_surrogates += 1
+        elif char in _CONTROL_CHARS_TO_REMOVE:
+            removed_controls += 1
+        else:
+            out.append(char)
+        i += 1
+    return "".join(out), removed_controls, replaced_surrogates
+
+
+def _sanitize_reply_strings(obj: Any) -> Tuple[Any, int, int]:
+    """Clean every string in a parsed result, at any depth.
+
+    Dict values, dict keys and list items all go through
+    _clean_reply_string; every other value (numbers, booleans, null) is
+    returned untouched.
+
+    Args:
+        obj: The parsed reply (or any sub-value of it).
+
+    Returns:
+        (cleaned value, control characters removed, lone surrogates
+        replaced) — the two counts accumulated over every string inside.
+    """
+    if isinstance(obj, str):
+        return _clean_reply_string(obj)
+    if isinstance(obj, list):
+        items = []
+        controls = surrogates = 0
+        for item in obj:
+            cleaned, c, s = _sanitize_reply_strings(item)
+            items.append(cleaned)
+            controls += c
+            surrogates += s
+        return items, controls, surrogates
+    if isinstance(obj, dict):
+        result = {}
+        controls = surrogates = 0
+        for key, value in obj.items():
+            cleaned_key, c, s = _sanitize_reply_strings(key)
+            controls += c
+            surrogates += s
+            cleaned_value, c, s = _sanitize_reply_strings(value)
+            controls += c
+            surrogates += s
+            result[cleaned_key] = cleaned_value
+        return result, controls, surrogates
+    return obj, 0, 0
 
 
 class AIService:
@@ -1422,23 +1598,42 @@ An empty list means the document is faithful."""
         # The characters are content, not malformation.
         #
         # WO-19 part D: both parses below repair invalid string escapes
-        # (a stray backslash the model copied) before giving up — the
-        # fallback extracts its braces from the ORIGINAL text and repairs
-        # that extract the same way, once. Every other error class keeps
-        # today's behaviour.
+        # before giving up — the fallback extracts its braces from the
+        # ORIGINAL text and repairs that extract the same way, once.
+        # Every other error class keeps today's behaviour. The model
+        # writes invalid JSON escapes itself: in WO-19 A's paid runs,
+        # replies on both t2 and t3 carried some, although the tailor
+        # prompts contained no backslash. A copied boundary escape is
+        # another possible source, not the measured one.
+        #
+        # WO-19 part E: whatever parses has its strings cleaned — control
+        # characters out, lone surrogates to U+FFFD — and the call logs
+        # one warning when it changed anything.
         try:
-            parsed = _loads_repairing_stray_escapes(text)
-            return parsed if isinstance(parsed, dict) else {}
+            parsed, repair = _loads_repairing_stray_escapes(text)
         except json.JSONDecodeError as e:
             logger.error("Failed to parse GLM response as JSON: %s", e)
-            # Last resort: outermost braces
+            # Last resort: outermost braces, extracted from the ORIGINAL
+            # text. The counts in the single warning describe the text
+            # that produced the returned result — the fallback's — so a
+            # backslash both attempts repaired is counted once; when
+            # nothing parses, they describe this last attempt.
+            repair = getattr(e, "repair", None)
             match = re.search(r"\{[\s\S]*\}", text)
             if match:
                 try:
-                    return _loads_repairing_stray_escapes(match.group(0))
-                except json.JSONDecodeError:
-                    return {}
+                    parsed, repair = _loads_repairing_stray_escapes(
+                        match.group(0))
+                except json.JSONDecodeError as fallback_err:
+                    repair = getattr(fallback_err, "repair", None) or repair
+                    parsed = None
+            else:
+                parsed = None
+        if not isinstance(parsed, dict):
+            _log_reply_repair(repair)
             return {}
+        _log_reply_repair(repair)
+        return parsed
 
     @staticmethod
     def _non_empty_str(value) -> bool:

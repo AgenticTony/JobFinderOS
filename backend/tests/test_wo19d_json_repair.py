@@ -2,11 +2,15 @@
 costs a draft.
 
 The WO-19 A boundary adds backslashes of its own (<\\/job_posting> in the
-posting, <\\JobPosting> for a look-alike in the CV), and GLM sometimes
-copies one into ordinary prose — \\' , \\_ , \\& — which json.loads rejects
-as ``Invalid \\escape``. Until now that reply was indistinguishable from
-any other malformation: three re-asks, then a failed draft, although every
-character the seeker wrote was present and only the backslash was stray.
+posting, <\\JobPosting> for a look-alike in the CV), and a reply may
+carry one in ordinary prose — \\' , \\_ , \\& — which json.loads rejects
+as ``Invalid \\escape``. The model writes invalid JSON escapes itself:
+in WO-19 A's paid runs, replies on both t2 and t3 carried some, although
+the tailor prompts contained no backslash. A copied boundary escape is
+another possible source, not the measured one. Until now that reply was
+indistinguishable from any other malformation: three re-asks, then a
+failed draft, although every character the seeker wrote was present and
+only the backslash was stray.
 
 The seam is ``AIService._parse_json``: every caller (match, tailor,
 judge, extract, suggest) goes through it. These tests pin the repair to
@@ -217,8 +221,8 @@ def test_ac_2(monkeypatch):
 def test_ac_2_keeps_the_wo19a_raw_reply_clean_up_first(monkeypatch):
     """remove_added_escapes still runs on the RAW reply before the parse,
     so a tag escape the boundary added and the model copied is still taken
-    out. changes_summary is returned as parsed and never cleaned after
-    the parse, so a copied escape there can only be gone because the raw
+    out. changes_summary gets no remove_added_escapes pass after the
+    parse, so a copied escape there can only be gone because the raw
     reply was cleaned — and its \\\\ form is a valid JSON escape, so the
     repair would have kept it."""
     reply = (
