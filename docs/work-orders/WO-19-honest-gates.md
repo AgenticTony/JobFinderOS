@@ -1,6 +1,6 @@
 # WO-19 — Honest gates II: work rights, language requirements, posting trust boundary
 
-> Priority: P1 · Depends on: none · Status: **part B executed 2026-09-15**, **part A 2026-12-01** and **part D 2026-12-02** (see execution records below; the paid checks for A are still owed); part C (language-requirement flag) designed, not started
+> Priority: P1 · Depends on: none · Status: **part B executed 2026-09-15**, **part A 2026-12-01**, **part D 2026-12-02** and **part E 2026-12-29** (see execution records below); part C (language-requirement flag) designed, not started
 > Origin: 2026-09-08 competitive review of `MadsLorentzen/ai-job-search`
 > (the only production-grade repo surveyed across three; see session
 > notes). Its evaluation framework ships three protections we lack.
@@ -77,7 +77,8 @@ Branch `feat/wo19a-tailor-judge-trust-boundary`; replaces draft PR #188.
   compare. The production judge is reported on its own line. Since part A a
   document with no readable fixed-judge verdict is left out of the rate and
   fails the run; in the t2 runs an unreadable reply counted as clean, so t2's
-  recorded rate may be too low.
+  recorded rate may be too low. Both were run on 2026-12-02; the
+  fabrication rates are not recorded here.
 
 ## Execution record — part D (2026-12-02)
 
@@ -85,10 +86,14 @@ Branch `factory/wo19d-tailor-json-escape-repair-*`. A stray backslash
 that makes an invalid JSON escape never costs a draft.
 
 - The trigger: part A's boundary adds backslashes of its own
-  (`<\/job_posting>`, `<\JobPosting>` for a look-alike in the CV), and
-  GLM sometimes copies one into ordinary prose (`\_`, `\'`, `\&`), which
+  (`<\/job_posting>`, `<\JobPosting>` for a look-alike in the CV), and a
+  reply may carry one in ordinary prose (`\_`, `\'`, `\&`), which
   `json.loads` rejects as `Invalid \escape` — a reply whose every
-  character the seeker wrote was present died as a format failure.
+  character the seeker wrote was present died as a format failure. The
+  model writes invalid JSON escapes itself: in WO-19 A's paid runs,
+  replies on both t2 and t3 carried some, although the tailor prompts
+  contained no backslash. A copied boundary escape is another possible
+  source, not the measured one.
 - The fix is one place, `AIService._parse_json`, so every caller gets it
   (match, tailor, judge, extract, suggest). A parse that fails with an
   error naming an invalid escape (`Invalid \escape`,
@@ -116,6 +121,57 @@ that makes an invalid JSON escape never costs a draft.
   closing double quote of a string (`\"` where the quote should end it)
   turns the failure into an unterminated string — another error class —
   and still fails as before.
+
+## Execution record — part E (2026-12-29)
+
+Branch `factory/wo19e-reply-sanitize-and-repair-followups-*`. A parsed
+reply never carries a character that breaks a letter, a PDF or a
+database write.
+
+- The cleaning: `AIService._parse_json` now cleans every string in the
+  result it returns, at any depth — dict values, dict keys, list items.
+  Control characters other than tab, line feed and carriage return
+  (U+0000-U+0008, U+000B, U+000C, U+000E-U+001F, and U+007F) are
+  removed; each unpaired surrogate is replaced by U+FFFD; a valid
+  surrogate pair is kept as the one code point it names. Every cleaned
+  string encodes as UTF-8, which a lone surrogate never does — that is
+  what used to break the PDF build and the database write. Non-string
+  values are untouched, a reply with nothing to clean is returned as
+  parsed, and a result rescued by the outermost-braces fallback is
+  cleaned the same way. Two keys of one dict can become the same after
+  cleaning: a key that needed no cleaning keeps its value, whatever
+  their order, and of two keys that both needed cleaning the last one
+  wins, as `json.loads` does for a repeated key. (Review round 1: the
+  later key used to win, so a reply pairing `cover_letter` with the same
+  key followed by U+0000 cost the letter `json.loads` keeps.)
+- The single warning: one `_parse_json` call logs exactly one WARNING
+  when it changed anything — stray backslashes removed (part D),
+  control characters removed or lone surrogates replaced (part E), a
+  reply that needed only cleaning included — and none when it changed
+  nothing. Part D's backslash phrasing with the two new counts
+  appended: `removed N stray escape backslash(es); characters that
+  followed them: <code points, or none>; removed M control
+  character(s); replaced K lone surrogate(s)`. The counts describe the
+  text that produced the returned result; when the call returns {},
+  its last attempt, so a stray backslash both attempts repaired is
+  counted once. A last attempt that repaired nothing logs no warning,
+  even when the first attempt repaired something; with no braces to
+  try, the first attempt is the last one. The two part E counts cover
+  every string in the parsed reply, the entry that lost its key to
+  another included. The parse-failure ERROR record stays as it was and
+  is not counted.
+- Measurement: 3 replies on t2 and 10 on t3, in the paid runs of
+  2026-12-02. Where the numbers come from: the owner's paid WO-19 A runs
+  — five postings, nine runs per prompt version — counted from the
+  `Invalid \escape` parse failures in the run logs, which stay outside
+  the repo because they hold a real CV.
+- The explanation is corrected wherever part D wrote that the model
+  copies the boundary's backslashes: the comment above
+  `_VALID_ESCAPE_CHARS` and the comment inside `_parse_json`
+  (`ai_service.py`), the module docstring of
+  `tests/test_wo19d_json_repair.py`, and the part D record above. No
+  prompt text changed: the tailoring pin stays `t4-92da8e21`, the match
+  pin `m2-7bc7123f`.
 
 ## Execution record — part B (2026-09-15, session 1)
 
