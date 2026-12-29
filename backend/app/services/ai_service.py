@@ -625,14 +625,19 @@ def _sanitize_reply_strings(obj: Any) -> Tuple[Any, int, int]:
 
     Dict values, dict keys and list items all go through
     _clean_reply_string; every other value (numbers, booleans, null) is
-    returned untouched.
+    returned untouched. Two keys of one dict can become the same after
+    cleaning: a key that needed no cleaning keeps its value, whatever
+    the order of the two, and of two keys that both needed cleaning the
+    last one wins, as json.loads does for a repeated key. A later key
+    never takes a value from the key json.loads already had.
 
     Args:
         obj: The parsed reply (or any sub-value of it).
 
     Returns:
         (cleaned value, control characters removed, lone surrogates
-        replaced) — the two counts accumulated over every string inside.
+        replaced) — the two counts accumulated over every string inside,
+        a string under an entry that lost its key to another included.
     """
     if isinstance(obj, str):
         return _clean_reply_string(obj)
@@ -647,6 +652,9 @@ def _sanitize_reply_strings(obj: Any) -> Tuple[Any, int, int]:
         return items, controls, surrogates
     if isinstance(obj, dict):
         result = {}
+        # The result keys whose value rides under a key that needed no
+        # cleaning: no cleaned twin may take its place.
+        kept_by_clean_key = set()
         controls = surrogates = 0
         for key, value in obj.items():
             cleaned_key, c, s = _sanitize_reply_strings(key)
@@ -655,7 +663,15 @@ def _sanitize_reply_strings(obj: Any) -> Tuple[Any, int, int]:
             cleaned_value, c, s = _sanitize_reply_strings(value)
             controls += c
             surrogates += s
+            key_needs_nothing = cleaned_key == key
+            if (cleaned_key in kept_by_clean_key
+                    and not key_needs_nothing):
+                # The value already there keeps its place. The strings
+                # under this entry are counted all the same.
+                continue
             result[cleaned_key] = cleaned_value
+            if key_needs_nothing:
+                kept_by_clean_key.add(cleaned_key)
         return result, controls, surrogates
     return obj, 0, 0
 
@@ -1581,7 +1597,26 @@ An empty list means the document is faithful."""
 
     @staticmethod
     def _parse_json(text: str) -> Dict[str, Any]:
-        """Parse the AI response, handling markdown code blocks (TalentHive pattern)."""
+        """Parse one AI reply into the dict its caller reads.
+
+        A reply inside a markdown code fence is unfenced first. The text
+        is parsed then, and when that fails the outermost braces of it are
+        tried once; a parse that fails on an invalid string escape is
+        retried once on a repaired copy (WO-19 part D). Whatever parses
+        has every string cleaned, at any depth: a control character other
+        than tab, line feed and carriage return is removed, a lone
+        surrogate replaced by U+FFFD (WO-19 part E). The call logs at most
+        one WARNING, when the attempt behind the returned result repaired
+        or cleaned anything — counts and code points, never the reply's
+        text.
+
+        Args:
+            text: The raw reply text.
+
+        Returns:
+            The parsed reply with every string cleaned, or ``{}`` when
+            nothing parsed or what parsed is not a dict.
+        """
         if "```json" in text:
             start = text.find("```json") + 7
             end = text.find("```", start)
@@ -1617,7 +1652,10 @@ An empty list means the document is faithful."""
             # text. The counts in the single warning describe the text
             # that produced the returned result — the fallback's — so a
             # backslash both attempts repaired is counted once; when
-            # nothing parses, they describe this last attempt.
+            # nothing parses, they describe this last attempt and nothing
+            # else: one that repaired nothing logs no warning, even when
+            # the first attempt repaired something. With no braces to
+            # try, the first attempt is the last one.
             repair = getattr(e, "repair", None)
             match = re.search(r"\{[\s\S]*\}", text)
             if match:
@@ -1625,7 +1663,7 @@ An empty list means the document is faithful."""
                     parsed, repair = _loads_repairing_stray_escapes(
                         match.group(0))
                 except json.JSONDecodeError as fallback_err:
-                    repair = getattr(fallback_err, "repair", None) or repair
+                    repair = getattr(fallback_err, "repair", None)
                     parsed = None
             else:
                 parsed = None

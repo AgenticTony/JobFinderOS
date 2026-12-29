@@ -1,6 +1,6 @@
 # WO-19 — Honest gates II: work rights, language requirements, posting trust boundary
 
-> Priority: P1 · Depends on: none · Status: **part B executed 2026-09-15**, **part A 2026-12-01**, **part D 2026-12-02** and **part E 2026-12-02** (see execution records below); part C (language-requirement flag) designed, not started
+> Priority: P1 · Depends on: none · Status: **part B executed 2026-09-15**, **part A 2026-12-01**, **part D 2026-12-02** and **part E 2026-12-29** (see execution records below); part C (language-requirement flag) designed, not started
 > Origin: 2026-09-08 competitive review of `MadsLorentzen/ai-job-search`
 > (the only production-grade repo surveyed across three; see session
 > notes). Its evaluation framework ships three protections we lack.
@@ -122,7 +122,7 @@ that makes an invalid JSON escape never costs a draft.
   turns the failure into an unterminated string — another error class —
   and still fails as before.
 
-## Execution record — part E (2026-12-02)
+## Execution record — part E (2026-12-29)
 
 Branch `factory/wo19e-reply-sanitize-and-repair-followups-*`. A parsed
 reply never carries a character that breaks a letter, a PDF or a
@@ -138,7 +138,12 @@ database write.
   what used to break the PDF build and the database write. Non-string
   values are untouched, a reply with nothing to clean is returned as
   parsed, and a result rescued by the outermost-braces fallback is
-  cleaned the same way.
+  cleaned the same way. Two keys of one dict can become the same after
+  cleaning: a key that needed no cleaning keeps its value, whatever
+  their order, and of two keys that both needed cleaning the last one
+  wins, as `json.loads` does for a repeated key. (Review round 1: the
+  later key used to win, so a reply pairing `cover_letter` with the same
+  key followed by U+0000 cost the letter `json.loads` keeps.)
 - The single warning: one `_parse_json` call logs exactly one WARNING
   when it changed anything — stray backslashes removed (part D),
   control characters removed or lone surrogates replaced (part E), a
@@ -149,13 +154,17 @@ database write.
   character(s); replaced K lone surrogate(s)`. The counts describe the
   text that produced the returned result; when the call returns {},
   its last attempt, so a stray backslash both attempts repaired is
-  counted once. The parse-failure ERROR record stays as it was and is
-  not counted.
-- Measurement: 3 replies on t2 and 10 on t3. Where the numbers come
-  from: the owner's paid WO-19 A runs — five postings, nine runs per
-  prompt version — counted from the `Invalid \escape` parse failures in
-  the run logs, which stay outside the repo because they hold a real
-  CV.
+  counted once. A last attempt that repaired nothing logs no warning,
+  even when the first attempt repaired something; with no braces to
+  try, the first attempt is the last one. The two part E counts cover
+  every string in the parsed reply, the entry that lost its key to
+  another included. The parse-failure ERROR record stays as it was and
+  is not counted.
+- Measurement: 3 replies on t2 and 10 on t3, in the paid runs of
+  2026-12-02. Where the numbers come from: the owner's paid WO-19 A runs
+  — five postings, nine runs per prompt version — counted from the
+  `Invalid \escape` parse failures in the run logs, which stay outside
+  the repo because they hold a real CV.
 - The explanation is corrected wherever part D wrote that the model
   copies the boundary's backslashes: the comment above
   `_VALID_ESCAPE_CHARS` and the comment inside `_parse_json`

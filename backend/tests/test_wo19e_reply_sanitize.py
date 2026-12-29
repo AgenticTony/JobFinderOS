@@ -128,6 +128,29 @@ CLEAN_ROWS = [
         ' "s": "x\\by"}',
         {"n": 7, "f": 2.5, "t": True, "no": False, "z": None, "s": "xy"},
         id="non-strings-untouched"),
+    # Two keys that become one after cleaning: the key that needed no
+    # cleaning keeps its value, in either order, at any depth. Before the
+    # review fix the later key always won, and the 'clean-key-first' rows
+    # came back as {'cover_letter': ''} — the letter json.loads keeps,
+    # lost.
+    pytest.param('{"cover_letter": "real", "cover_letter\\u0000": ""}',
+                 {"cover_letter": "real"}, id="clean-key-first"),
+    pytest.param('{"cover_letter\\u0000": "", "cover_letter": "real"}',
+                 {"cover_letter": "real"}, id="clean-key-last"),
+    pytest.param('{"outer": [{"cover_letter": "real",'
+                             ' "cover_letter\\u0000": ""}]}',
+                 {"outer": [{"cover_letter": "real"}]},
+                 id="clean-key-first-nested"),
+    pytest.param('{"outer": [{"cover_letter\\u0000": "",'
+                             ' "cover_letter": "real"}]}',
+                 {"outer": [{"cover_letter": "real"}]},
+                 id="clean-key-last-nested"),
+    # Two keys that both needed cleaning: the last one wins, as
+    # json.loads does for a repeated key.
+    pytest.param('{"a\\u0000": 1, "a\\u0001": 2}', {"a": 2},
+                 id="both-cleaned-last-wins"),
+    pytest.param('{"a\\u0001": 2, "a\\u0000": 1}', {"a": 1},
+                 id="both-cleaned-last-wins-reversed"),
 ]
 
 
@@ -152,6 +175,37 @@ def test_ac_1_leaves_a_clean_reply_alone():
         assert AIService._parse_json(reply) == json.loads(reply, strict=False)
 
 
+def test_ac_1_two_keys_become_one(monkeypatch):
+    """Two keys that become the same after cleaning never cost the value
+    under the key that needed no cleaning — wherever it comes, and end to
+    end: the letter json.loads keeps is the letter the caller gets, on
+    one call. Before the review fix {"cover_letter": "real",
+    "cover_letter\\u0000": ""} came back as {'cover_letter': ''}; through
+    the tailor that was three calls and a failed draft."""
+    # A clean key before, between or after two cleaned ones: its value
+    # stays.
+    for reply in ('{"a": 1, "a\\u0000": 2, "a\\u0001": 3}',
+                  '{"a\\u0000": 2, "a": 1, "a\\u0001": 3}',
+                  '{"a\\u0000": 2, "a\\u0001": 3, "a": 1}'):
+        assert AIService._parse_json(reply) == {"a": 1}
+
+    # Through the tailor, in either order: the real letter reaches the
+    # caller on one _complete call.
+    letter = "Hej! Om " + REPLY_MARKER + "."
+    for reply in (
+            '{"cover_letter": "' + letter + '", "tailored_cv": "CV.", '
+            '"changes_summary": [], "cover_letter\\u0000": ""}',
+            '{"cover_letter\\u0000": "", "cover_letter": "' + letter
+            + '", "tailored_cv": "CV.", "changes_summary": []}'):
+        calls, out = _tailor(monkeypatch, reply)
+        assert out["cover_letter"] == letter
+        assert out["tailored_cv"] == "CV."
+        assert len(calls) == 1, (
+            f"a colliding key must not cost the letter (got {len(calls)} "
+            "_complete calls)"
+        )
+
+
 # ── AC-2 ────────────────────────────────────────────────────────────────
 
 #: The whole warning, written out by hand from the contract: part D's
@@ -166,6 +220,21 @@ WARNING_CLEANING_ONLY = (
     "backslash(es); characters that followed them: none; removed 1 "
     "control character(s); replaced 0 lone surrogate(s)"
 )
+WARNING_BACKSLASH_ONLY = (
+    "malformed reply repaired for JSON: removed 1 stray escape "
+    "backslash(es); characters that followed them: U+005F; removed 0 "
+    "control character(s); replaced 0 lone surrogate(s)"
+)
+#: A control character in a key and one in the value under it.
+WARNING_TWO_CONTROLS = (
+    "malformed reply repaired for JSON: removed 0 stray escape "
+    "backslash(es); characters that followed them: none; removed 2 "
+    "control character(s); replaced 0 lone surrogate(s)"
+)
+
+
+def _errors(records):
+    return [r.getMessage() for r in records if r.levelno == logging.ERROR]
 
 
 def test_ac_2(monkeypatch, caplog):
@@ -199,11 +268,52 @@ def test_ac_2(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING,
                          logger="app.services.ai_service"):
         assert AIService._parse_json('{"a": "x\\_y" "b": 1}') == {}
-    assert len(warnings(caplog.records)) == 1
+    assert warnings(caplog.records) == [WARNING_BACKSLASH_ONLY]
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert len(errors) == 1, (
         "the existing parse-failure ERROR record must stay, exactly once"
     )
+
+    # (b2) Nothing parses and the LAST attempt repaired nothing: {} and NO
+    # warning. The only stray backslash sits outside the braces, so the
+    # first attempt repaired one and the braces it fell back to none.
+    # Before the review fix the first attempt's count was logged. The
+    # ERROR record stays, exactly once.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING,
+                         logger="app.services.ai_service"):
+        assert AIService._parse_json('["x\\_y", {"a": 1 "b": 2}]') == {}
+    assert warnings(caplog.records) == []
+    assert len(_errors(caplog.records)) == 1
+
+    # (b3) The last attempt is the one counted — never the first, never
+    # both: the first attempt here repaired three backslashes, the braces
+    # it fell back to one.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING,
+                         logger="app.services.ai_service"):
+        assert AIService._parse_json(
+            '["x\\_y x\\&z", {"a": "x\\_y" "b": 1}]') == {}
+    assert warnings(caplog.records) == [WARNING_BACKSLASH_ONLY]
+    assert len(_errors(caplog.records)) == 1
+
+    # (b4) No braces to try: the first attempt is the last one, so its
+    # repair is the one counted. (The reply has to open inside a string
+    # for the escape to be what fails it: 'x\_y' fails on 'Expecting
+    # value' first, repairs nothing and rightly logs no warning.)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING,
+                         logger="app.services.ai_service"):
+        assert AIService._parse_json('"x\\_y') == {}
+    assert warnings(caplog.records) == [WARNING_BACKSLASH_ONLY]
+    assert len(_errors(caplog.records)) == 1
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING,
+                         logger="app.services.ai_service"):
+        assert AIService._parse_json('x\\_y') == {}
+    assert warnings(caplog.records) == []
+    assert len(_errors(caplog.records)) == 1
 
     # (c) A reply needing only cleaning: parses, one control character
     # goes, and the warning still fires — with 'none' where no character
@@ -235,6 +345,19 @@ def test_ac_2(monkeypatch, caplog):
     assert warnings(caplog.records) == [WARNING_CLEANING_ONLY]
     for record in caplog.records:
         assert REPLY_MARKER not in record.getMessage()
+
+    # (f) A key collision changes which value survives, never the counts:
+    # they cover every string the reply parsed, the entry that lost
+    # included, whichever order the two keys come in — here one control
+    # character in its key, one in its value.
+    with caplog.at_level(logging.WARNING,
+                         logger="app.services.ai_service"):
+        for reply in (
+                '{"cover_letter\\u0000": "x\\u0001", "cover_letter": "real"}',
+                '{"cover_letter": "real", "cover_letter\\u0000": "x\\u0001"}'):
+            caplog.clear()
+            assert AIService._parse_json(reply) == {"cover_letter": "real"}
+            assert warnings(caplog.records) == [WARNING_TWO_CONTROLS]
 
 
 # ── AC-3 ────────────────────────────────────────────────────────────────
@@ -319,6 +442,22 @@ def _section(doc: str, heading: str) -> str:
     return doc[start:end if end != -1 else len(doc)]
 
 
+def _bullet(section: str, start: str) -> str:
+    """One '- ' bullet of a work-order section, normalised: from the line
+    that opens with ``start`` to the next bullet, a blank line or the
+    section's end."""
+    lines = section.splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith("- " + start):
+            block = [line]
+            for following in lines[index + 1:]:
+                if not following.strip() or following.startswith("- "):
+                    break
+                block.append(following)
+            return _normalised("\n".join(block))
+    raise AssertionError(f"bullet not found in section: {start}")
+
+
 def test_ac_4():
     """The explanation is corrected wherever part D wrote that the model
     copies the boundary's backslashes; the WO-19 record gains part E
@@ -360,22 +499,52 @@ def test_ac_4():
     after_d = doc[doc.index("## Execution record — part D"):]
     next_heading = after_d.split("\n## ", 1)[1].splitlines()[0]
     assert next_heading.startswith("Execution record — part E"), next_heading
-    part_e = _normalised(_section(doc, "## Execution record — part E"))
+    part_e_source = _section(doc, "## Execution record — part E")
+    part_e = _normalised(part_e_source)
     # It names the cleaning and the single warning, and records the
-    # measurement with its date.
+    # measurement.
     assert "control characters" in part_e
     assert "lone surrogates" in part_e
     assert "single warning" in part_e
     assert "3 replies on t2 and 10 on t3" in part_e
-    assert "2026-12-02" in part_e
 
-    # The header status line names part E beside parts B, A and D and no
-    # longer says 'still owed'.
+    # The record carries two dates, each in its own place: part E was
+    # built on 2026-12-29, and 2026-12-02 is the date of the paid
+    # measurement, beside the counts in the Measurement bullet. The part E
+    # head under review carried the measurement's date in the heading and
+    # the status line, and a bare "2026-12-02 somewhere in the section"
+    # passed on the heading's.
+    assert part_e_source.startswith(
+        "## Execution record — part E (2026-12-29)"), part_e_source[:60]
+    measurement = _bullet(part_e_source, "Measurement:")
+    assert ("Measurement: 3 replies on t2 and 10 on t3, in the paid runs "
+            "of 2026-12-02.") in measurement
+
+    # The record states the two rules the review added: which value
+    # survives two keys that become one, and which attempt the counts
+    # describe when nothing parses.
+    assert "a key that needed no cleaning keeps its value" in part_e
+    assert "last one wins" in part_e
+    assert ("A last attempt that repaired nothing logs no warning, even "
+            "when the first attempt repaired something") in part_e
+
+    # The header status line names part E, built 2026-12-29, beside parts
+    # B, A and D and no longer says 'still owed'.
     status = doc[doc.index("> Priority:"):]
     assert status.splitlines()[0].startswith("> Priority:")
     for part in ("part B", "part A", "part D", "part E"):
         assert part in status.splitlines()[0], part
+    assert "**part E 2026-12-29**" in status.splitlines()[0]
     assert "still owed" not in status.splitlines()[0]
+
+    # AC-4 on the code: _parse_json is a changed helper, and its
+    # docstring is Google-style — it says what it returns, that it cleans
+    # the strings and that it logs at most one warning. The words are
+    # pinned, not the line lengths.
+    parse_doc = " ".join((AIService._parse_json.__doc__ or "").split())
+    for required in ("Args:", "text:", "Returns:", "{}",
+                     "every string", "at most one WARNING"):
+        assert required in parse_doc, required
 
     # The part A 'Owed after merge (paid)' bullet keeps its text and
     # gains the run date.
