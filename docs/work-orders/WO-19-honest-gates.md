@@ -182,8 +182,9 @@ model reply never cost the reply, or part of it.
   parsing it, using find() over the whole text, so the first three
   backticks anywhere were read as a fence. A valid reply whose own text
   carried them — a cover letter quoting code, a string holding
-  "```json{}" — was lost: `{}` after one ERROR, three re-asks, a failed
-  draft, although every character the seeker was shown was present. A
+  "```json{}" — was lost: `{}` after one ERROR per call, three
+  `_complete` calls, a failed draft, although every character the
+  seeker was shown was present. A
   reply whose fence was never closed lost its last character to the same
   find(). And the cut could hand back one inner object as the whole
   reply: `{"a": "```json", "b": {"k": "v"}, "c": "```"}` came back as

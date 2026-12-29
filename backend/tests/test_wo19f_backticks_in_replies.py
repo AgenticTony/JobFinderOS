@@ -3,7 +3,7 @@ part of it.
 
 Until part F ``AIService._parse_json`` unfenced a reply BEFORE parsing
 it, so the first three backticks anywhere in the text were read as a
-fence — a cover letter quoting code, a string holding "``json{}" — and
+fence — a cover letter quoting code, a string holding "```json{}" — and
 everything outside the cut was thrown away. A valid reply came back as
 ``{}``; worse, the cut could hand back ONE INNER OBJECT as the whole
 reply. A fence that was never closed ate the reply's last character by
@@ -299,10 +299,15 @@ def test_ac_4():
     assert "as the whole reply" in part_f
 
     # It names the known limits and the accepted change from the
-    # contract's out_of_scope.
+    # contract's out_of_scope — all three limits, and the one accepted
+    # change.
     assert "fenced JSON array" in part_f
     assert "prose containing braces" in part_f
+    assert "RecursionError" in part_f
     assert "surplus character" in part_f
+    # No prompt text moved, in the record as in the code.
+    assert "t4-92da8e21" in part_f
+    assert "m2-7bc7123f" in part_f
 
     # The header status line names part F with the same date as the
     # heading, no longer says 'not started', and says of part C what
