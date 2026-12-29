@@ -1,6 +1,6 @@
 # WO-19 — Honest gates II: work rights, language requirements, posting trust boundary
 
-> Priority: P1 · Depends on: none · Status: **part B executed 2026-09-15**, **part A 2026-12-01**, **part D 2026-12-02** and **part E 2026-12-29** (see execution records below); part C (language-requirement flag) designed, not started
+> Priority: P1 · Depends on: none · Status: **part B executed 2026-09-15**, **part A 2026-12-01**, **part D 2026-12-02**, **part E 2026-12-29** and **part F 2026-12-29** (see execution records below); part C (language-requirement flag) merged 2026-12-28 (#200, follow-up #201)
 > Origin: 2026-09-08 competitive review of `MadsLorentzen/ai-job-search`
 > (the only production-grade repo surveyed across three; see session
 > notes). Its evaluation framework ships three protections we lack.
@@ -172,6 +172,48 @@ database write.
   `tests/test_wo19d_json_repair.py`, and the part D record above. No
   prompt text changed: the tailoring pin stays `t4-92da8e21`, the match
   pin `m2-7bc7123f`.
+
+## Execution record — part F (2026-12-29)
+
+Branch `factory/wo19f-backticks-never-cost-a-reply-*`. Backticks in a
+model reply never cost the reply, or part of it.
+
+- The bug: `AIService._parse_json` cut a fence out of a reply BEFORE
+  parsing it, using find() over the whole text, so the first three
+  backticks anywhere were read as a fence. A valid reply whose own text
+  carried them — a cover letter quoting code, a string holding
+  "```json{}" — was lost: `{}` after one ERROR, three re-asks, a failed
+  draft, although every character the seeker was shown was present. A
+  reply whose fence was never closed lost its last character to the same
+  find(). And the cut could hand back one inner object as the whole
+  reply: `{"a": "```json", "b": {"k": "v"}, "c": "```"}` came back as
+  `{"k": "v"}`, a dict the caller never asked for and cannot tell from
+  the reply it asked for.
+- The fix is the order of the texts tried: the whole reply first, then
+  its fenced block — a fence is a LINE, so backticks mid-string are
+  content, and an opening fence that is never closed runs to the end of
+  the reply — then the outermost braces of the text last tried, as
+  before. The parse-failure ERROR is logged only when neither the whole
+  reply nor its fenced block parsed; a rescue by the outermost braces
+  after that still logs it, as it always did. Part D's repair, part E's
+  cleaning and the single structure-only warning apply to every attempt
+  exactly as before, and the counts still describe the attempt behind
+  the returned result.
+- Known limits, accepted: a fenced or prose-wrapped reply whose own text
+  contains a complete fenced JSON array still returns `{}` (the array's
+  own fence line is read as the reply's closing fence); backticks in the
+  text of a reply that is followed or preceded by prose containing
+  braces still lose the reply — the outermost-braces rescue spans the
+  prose and fails, as it did before, and a reply with no backticks in it
+  fails the same way; a reply nested more than about 1,000 levels deep
+  still dies on RecursionError.
+- Accepted change: a reply with an unclosed fence and one surplus
+  character after its JSON. Today it parses only because the code cuts
+  the last character by accident; it may return `{}`. Measured after
+  part F it still returns the object — through the outermost-braces
+  rescue now, not the accidental cut.
+- No prompt text changed: the tailoring pin stays `t4-92da8e21`, the
+  match pin `m2-7bc7123f`.
 
 ## Execution record — part B (2026-09-15, session 1)
 

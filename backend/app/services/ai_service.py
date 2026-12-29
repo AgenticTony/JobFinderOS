@@ -676,6 +676,35 @@ def _sanitize_reply_strings(obj: Any) -> Tuple[Any, int, int]:
     return obj, 0, 0
 
 
+#: WO-19 part F: a markdown code fence, as a LINE. Three backticks open a
+#: fence whether an info string follows (```json) or not; three backticks
+#: inside a JSON string value sit mid-line ("Use ```x``` now") and are
+#: content, not a fence. Before part F the fence was hunted with find()
+#: over the whole reply, so those backticks were read as a fence and the
+#: reply around them was thrown away.
+_FENCE_JSON_LINE_RE = re.compile(r"^[ \t]*```json", re.MULTILINE)
+_FENCE_LINE_RE = re.compile(r"^[ \t]*```", re.MULTILINE)
+
+
+def _fenced_block(text: str) -> Optional[str]:
+    """The content of the reply's first code fence, or None when no fence
+    line opens one.
+
+    A ```json fence wins over a plain one wherever each of them sits
+    (the precedence the old find() had, kept): a reply may carry a plain
+    block of prose before the JSON block. The content runs from just
+    after the opening fence's marker to the next fence line — or, when
+    the opening fence is never closed, to the end of the reply: a model
+    that ran out of reply must not lose its JSON to the missing fence.
+    """
+    opening = _FENCE_JSON_LINE_RE.search(text) or _FENCE_LINE_RE.search(text)
+    if opening is None:
+        return None
+    closing = _FENCE_LINE_RE.search(text, opening.end())
+    end = closing.start() if closing is not None else len(text)
+    return text[opening.end():end].strip()
+
+
 class AIService:
     """Service for AI profile extraction and job matching using GLM via Z.ai."""
 
@@ -1599,16 +1628,21 @@ An empty list means the document is faithful."""
     def _parse_json(text: str) -> Dict[str, Any]:
         """Parse one AI reply into the dict its caller reads.
 
-        A reply inside a markdown code fence is unfenced first. The text
-        is parsed then, and when that fails the outermost braces of it are
-        tried once; a parse that fails on an invalid string escape is
-        retried once on a repaired copy (WO-19 part D). Whatever parses
-        has every string cleaned, at any depth: a control character other
-        than tab, line feed and carriage return is removed, a lone
-        surrogate replaced by U+FFFD (WO-19 part E). The call logs at most
-        one WARNING, when the attempt behind the returned result repaired
-        or cleaned anything — counts and code points, never the reply's
-        text.
+        Three texts are tried in order: the whole reply, then the fenced
+        block when a fence line opens one, then the outermost braces of
+        the text last tried. Until part F the fence came first, so a
+        valid reply whose own text carried three backticks — a cover
+        letter quoting code — was cut at them and lost, and a fence
+        inside that text could hand back one inner object as the whole
+        reply. A parse that fails on an invalid string escape is retried
+        once on a repaired copy (WO-19 part D). Whatever parses has every
+        string cleaned, at any depth: a control character other than tab,
+        line feed and carriage return is removed, a lone surrogate
+        replaced by U+FFFD (WO-19 part E). The call logs at most one
+        WARNING, when the attempt behind the returned result repaired or
+        cleaned anything — counts and code points, never the reply's text
+        — and one ERROR only when neither the whole reply nor its fenced
+        block parsed.
 
         Args:
             text: The raw reply text.
@@ -1617,22 +1651,20 @@ An empty list means the document is faithful."""
             The parsed reply with every string cleaned, or ``{}`` when
             nothing parsed or what parsed is not a dict.
         """
-        if "```json" in text:
-            start = text.find("```json") + 7
-            end = text.find("```", start)
-            text = text[start:end].strip()
-        elif "```" in text:
-            start = text.find("```") + 3
-            end = text.find("```", start)
-            text = text[start:end].strip()
-
         # strict=False: GLM routinely puts raw newlines/tabs INSIDE string
         # values (a cover letter's paragraph breaks). Strict mode rejected
         # them as "Invalid control character" and failed draft 41 on 3/3
         # attempts with finish=stop (2026-10-16, reproduced with no load).
         # The characters are content, not malformation.
         #
-        # WO-19 part D: both parses below repair invalid string escapes
+        # WO-19 part F: the whole reply is tried before any fence is cut
+        # out of it, so backticks inside a reply's own text cost nothing.
+        # The fence is a LINE (_fenced_block above), and one that is never
+        # closed runs to the end of the reply. The ERROR is logged for the
+        # whole-reply and fenced-block failures alone — a rescue by the
+        # outermost braces after that still logs it, as it always did.
+        #
+        # WO-19 part D: every parse below repairs invalid string escapes
         # before giving up — the fallback extracts its braces from the
         # ORIGINAL text and repairs that extract the same way, once.
         # Every other error class keeps today's behaviour. The model
@@ -1644,20 +1676,36 @@ An empty list means the document is faithful."""
         # WO-19 part E: whatever parses has its strings cleaned — control
         # characters out, lone surrogates to U+FFFD — and the call logs
         # one warning when it changed anything.
-        try:
-            parsed, repair = _loads_repairing_stray_escapes(text)
-        except json.JSONDecodeError as e:
-            logger.error("Failed to parse GLM response as JSON: %s", e)
+        candidates = [text]
+        fenced = _fenced_block(text)
+        if fenced is not None:
+            candidates.append(fenced)
+        parsed: Any = None
+        repair: Optional[_ReplyRepair] = None
+        failure: Optional[json.JSONDecodeError] = None
+        for candidate in candidates:
+            try:
+                parsed, repair = _loads_repairing_stray_escapes(candidate)
+                break
+            except json.JSONDecodeError as err:
+                failure = err
+                repair = getattr(err, "repair", None)
+        else:
+            # Neither the whole reply nor its fenced block parsed. A
+            # reply that parsed to something that is not a dict (an
+            # array, a bare string) is not a failure of the parse: it
+            # breaks out above and never reaches this ERROR.
+            logger.error("Failed to parse GLM response as JSON: %s", failure)
             # Last resort: outermost braces, extracted from the ORIGINAL
-            # text. The counts in the single warning describe the text
-            # that produced the returned result — the fallback's — so a
-            # backslash both attempts repaired is counted once; when
-            # nothing parses, they describe this last attempt and nothing
-            # else: one that repaired nothing logs no warning, even when
-            # the first attempt repaired something. With no braces to
-            # try, the first attempt is the last one.
-            repair = getattr(e, "repair", None)
-            match = re.search(r"\{[\s\S]*\}", text)
+            # text of the last candidate. The counts in the single warning
+            # describe the text that produced the returned result — the
+            # fallback's — so a backslash earlier attempts repaired too is
+            # counted once; when nothing parses, they describe this last
+            # attempt and nothing else: one that repaired nothing logs no
+            # warning, even when an earlier attempt repaired something.
+            # With no braces to try, the last attempt above is the last
+            # one.
+            match = re.search(r"\{[\s\S]*\}", candidates[-1])
             if match:
                 try:
                     parsed, repair = _loads_repairing_stray_escapes(
@@ -1665,8 +1713,6 @@ An empty list means the document is faithful."""
                 except json.JSONDecodeError as fallback_err:
                     repair = getattr(fallback_err, "repair", None)
                     parsed = None
-            else:
-                parsed = None
         if not isinstance(parsed, dict):
             _log_reply_repair(repair)
             return {}
