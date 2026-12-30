@@ -14,6 +14,14 @@ breadcrumb data, span data and span descriptions, so key-name redaction
 never saw it. Every string bound for Sentry is therefore run through
 _mask_addresses() first; url/http.query/http.fragment values are masked
 by COMPONENT so the breadcrumb still says which call was made.
+
+Incoming requests: the ASGI/Starlette integration attaches the request —
+url, query string, headers, cookies and the PARSED JSON BODY — to the
+transaction it samples for the call and to every error event raised
+inside it (its event processors run for transactions too). Both hooks
+therefore run _scrub_http_exchange(): the body-ish fields are dropped
+wholesale, the url is masked by component and every header value as
+span text (a URL in it by component, the rest as free text).
 """
 
 import logging
@@ -306,17 +314,38 @@ def _scrub_breadcrumbs(event):
             crumb["data"] = _redact(crumb["data"], url_components=True)
 
 
+def _scrub_http_exchange(event):
+    """Treat the event's request and response the same way, wherever the
+    pocket came from: data, body, cookies and query_string are dropped
+    wholesale ('[redacted]'), the url is masked by component, and every
+    header value as span text — a URL in a header value (Referer: a page
+    URL with the address in its query) by component, other header text
+    as free text. A pocket that is not a dict (None, absent) and header
+    values that are not strings are left exactly as they are."""
+    for pocket in ("request", "response"):
+        body = event.get(pocket)
+        if not isinstance(body, dict):
+            continue
+        for key in ("data", "body", "cookies", "query_string"):
+            if key in body:
+                body[key] = "[redacted]"
+        if isinstance(body.get("url"), str):
+            body["url"] = _mask_url(body["url"])
+        headers = body.get("headers")
+        if isinstance(headers, dict):
+            for name, value in headers.items():
+                if isinstance(value, str):
+                    headers[name] = _mask_span_text(value)
+
+
 def scrub_pii(event, hint=None):
-    """Sentry before_send: drop request/response bodies entirely,
-    redact known PII-carrying fields recursively, and mask every email
-    address — in breadcrumb data (including the url/http.query keys the
+    """Sentry before_send: drop request/response bodies, cookies and
+    query strings entirely, redact known PII-carrying fields recursively,
+    and mask every email address — in the request/response url and
+    headers, in breadcrumb data (including the url/http.query keys the
     HttpxIntegration writes for each outgoing request), in the event's
     own text (message, logentry, exception values) and in extra."""
-    for pocket in ("request", "response"):
-        body = (event.get(pocket) or {})
-        for k in ("data", "body", "cookies", "query_string"):
-            if k in body:
-                body[k] = "[redacted]"
+    _scrub_http_exchange(event)
     extra = event.get("extra")
     if isinstance(extra, dict):
         event["extra"] = _redact(extra)
@@ -361,10 +390,14 @@ def scrub_transaction(event, hint=None):
     """Sentry before_send_transaction: the same address masking on the
     transaction name and on every span's description and data (the
     HttpxIntegration names each http.client span '<METHOD> <url>' and
-    sets span data url and http.query). Masks only addresses — no span
-    is dropped and no other field is changed. Transaction events carry
-    no breadcrumbs in sentry-sdk 2.68.1 (scope.py applies them only to
-    non-transaction events), so there are none to scrub here."""
+    sets span data url and http.query), and _scrub_http_exchange() on
+    the request/response — the ASGI integration attaches the sampled
+    request (url, query string, headers, JSON body) to the transaction
+    too. Masks and redacts only those — no span is dropped and no other
+    field is changed. Transaction events carry no breadcrumbs in
+    sentry-sdk 2.68.1 (scope.py applies them only to non-transaction
+    events), so there are none to scrub here."""
+    _scrub_http_exchange(event)
     if isinstance(event.get("transaction"), str):
         event["transaction"] = _mask_span_text(event["transaction"])
     spans = event.get("spans")
