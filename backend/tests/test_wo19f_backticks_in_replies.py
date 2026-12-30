@@ -23,6 +23,7 @@ implementation computes it.
 
 import logging
 import re
+import time
 from pathlib import Path
 
 import pytest
@@ -105,8 +106,8 @@ BACKTICK_ROWS = [
     pytest.param('{"cover_letter": "a ``` b", "meta": {"k": "v"}}',
                  {"cover_letter": "a ``` b", "meta": {"k": "v"}},
                  id="bare-inner-object-today"),
-    # Wrapped in a fence: the fence is a LINE, backticks mid-string are
-    # content.
+    # Wrapped in a fence: a fence is a marker, so backticks mid-string
+    # are content.
     pytest.param("```json\n" + REPLY_1 + "\n```", REPLY_1_OBJECT,
                  id="json-fence"),
     pytest.param("```\n" + REPLY_1 + "\n```", REPLY_1_OBJECT,
@@ -121,6 +122,148 @@ BACKTICK_ROWS = [
     pytest.param('```json\n{"a": "x"}', {"a": "x"},
                  id="unclosed-json-fence"),
     pytest.param('```\n{"a": "x"}', {"a": "x"}, id="unclosed-plain-fence"),
+    # Review round 1: an opening fence that does not start its line. The
+    # first part F head saw a fence only there, took the closing fence for
+    # the opener and read what came AFTER the block. Main reads each of
+    # these; every expected value is the object the reply spells.
+    pytest.param('Here it is: ```json\n{"a": "x"}\n```', {"a": "x"},
+                 id="opener-after-prose-json"),
+    pytest.param('Here it is: ```\n{"a": "x"}\n```', {"a": "x"},
+                 id="opener-after-prose-plain"),
+    pytest.param('Here it is: ```json\n{"a": "x"}\n```\nHope this helps.',
+                 {"a": "x"}, id="opener-after-prose-then-prose"),
+    pytest.param('> ```json\n{"a": "x"}\n```', {"a": "x"},
+                 id="opener-in-blockquote"),
+    pytest.param('- ```json\n{"a": "x"}\n```', {"a": "x"},
+                 id="opener-in-list-item"),
+    pytest.param('**JSON:** ```json\n{"a": "x"}\n```', {"a": "x"},
+                 id="opener-after-bold-label"),
+    pytest.param('For {name}: ```json\n{"a": "x"}\n```', {"a": "x"},
+                 id="brace-in-prose-before-block"),
+    # The first block wins, as it does for two ```json blocks.
+    pytest.param('A: ```json\n{"a": "x"}\n```\nB: ```json\n{"b": 2}\n```',
+                 {"a": "x"}, id="two-mid-line-blocks-first-wins"),
+    # What follows the block never becomes the answer — here the very
+    # object that reads as a clean verdict.
+    pytest.param('Here: ```json\n{"unsupported": [{"claim": "c"}]}\n```\n'
+                 'A clean one would be {"unsupported": []}',
+                 {"unsupported": [{"claim": "c"}]},
+                 id="prose-with-braces-after-block"),
+    pytest.param('Here: ```json\n{"unsupported": [{"claim": "c"}]}\n```\n'
+                 '{"unsupported": []}',
+                 {"unsupported": [{"claim": "c"}]}, id="object-after-block"),
+    # A closing fence on the JSON's own line.
+    pytest.param('```json\n{"a": "x"} ```\nfill in {name}', {"a": "x"},
+                 id="closer-on-json-line"),
+    pytest.param('```json{"a": "x"} ``` fill in {name}', {"a": "x"},
+                 id="one-line-block"),
+    # Review round 1, own attack: the block ends at the fence that closes
+    # valid JSON, wherever that one sits. Every fence before it sits
+    # inside a string value, so the text up to it is not JSON.
+    pytest.param('```json\n{"cover_letter": "Run:\n```\nnpm test\n```\n'
+                 'then call me.", "n": 1}\n```',
+                 {"cover_letter": "Run:\n```\nnpm test\n```\nthen call me.",
+                  "n": 1}, id="own-line-fences-inside-a-string"),
+    pytest.param('Here it is: ```\n{"a": "x```", "b": {"k": "v"}}\n```',
+                 {"a": "x```", "b": {"k": "v"}},
+                 id="backticks-in-string-before-inner-object"),
+    pytest.param('```json\n{"a": "x```"} ``` done', {"a": "x```"},
+                 id="backticks-then-closer-on-json-line"),
+    pytest.param('````json\n{"a": "x"}\n```', {"a": "x"},
+                 id="four-backtick-opener"),
+    # A fence whose block holds no bracket is passed over: a code sample,
+    # a note, a run of backticks in prose. The JSON block behind it is
+    # read as the block, and the first block that could be JSON wins.
+    pytest.param('```\nprint(1)\n```\n```json\n{"a": "x"}\n```',
+                 {"a": "x"}, id="code-block-before-block"),
+    pytest.param('```\nSome notes.\n```\n```json\n{"a": "x"}\n```',
+                 {"a": "x"}, id="notes-block-before-block"),
+    pytest.param('```\nUnclosed notes\n```json\n{"a": "x"}\n```',
+                 {"a": "x"}, id="unclosed-notes-before-block"),
+    pytest.param('Use ``` for code.\n```json\n{"a": "x"}\n```',
+                 {"a": "x"}, id="backticks-in-prose-before-block"),
+    pytest.param('The ```json``` block:\n```json\n{"a": "x"}\n```',
+                 {"a": "x"}, id="json-markers-in-prose-before-block"),
+    pytest.param('```\n{"first": 1}\n```\n```json\n{"second": 2}\n```',
+                 {"first": 1}, id="plain-block-then-json-block-first-wins"),
+    # The reply's JSON began before its first fence, so nothing after
+    # that fence is the answer. A reply that spells one object before
+    # the fence and another after it has none: {}.
+    pytest.param('{"a": "x ``` y"}\nThanks', {"a": "x ``` y"},
+                 id="bare-backticks-in-string-then-prose"),
+    pytest.param('{"a": "x"}\n```\n{"second": 2}', {},
+                 id="object-then-stray-fence-then-object"),
+    pytest.param('{"a": "x\\_y"}\n```\n{"second": 2}', {},
+                 id="repaired-object-then-stray-fence-then-object"),
+    pytest.param('~~~json\n{"a": "x ``` y"}\n```\n{"second": 2}', {},
+                 id="tilde-block-backticks-inside-then-object"),
+    pytest.param('[{"a": "x ``` y"}] thanks!', {},
+                 id="array-backticks-in-string-then-prose"),
+    pytest.param('Result:\n[{"a": "x ``` y"}]\nThanks', {},
+                 id="prose-then-array-backticks-in-string"),
+    # A string is open when the fence comes: JSON began before it all
+    # the same.
+    pytest.param('Result:\n["```", {"a": "```json"}]\nThanks', {},
+                 id="prose-then-array-open-string"),
+    # JSON that is malformed but balanced — neither complete nor cut
+    # off — began before the fence all the same.
+    pytest.param('{"a": 1 "b": 2}\n```\n{"second": 2}', {},
+                 id="malformed-object-then-stray-fence-then-object"),
+    pytest.param('Here it is:\n{"a": 1 "b": 2}\n```\n{"second": 2}', {},
+                 id="prose-then-malformed-object-then-stray-fence"),
+    pytest.param('{"unsupported": [{"claim": "c"} "x": 1}\n```\n'
+                 '{"unsupported": []}', {},
+                 id="malformed-verdict-then-stray-fence-then-clean"),
+    # ... and so does JSON whose keys are not quoted.
+    pytest.param('Here it is:\n{unsupported: []}\n```\n'
+                 '{"unsupported": [{"claim": "c"}]}', {},
+                 id="unquoted-key-object-then-stray-fence-then-object"),
+    # A colon OUTSIDE the prose brace is not a key: the block is read.
+    pytest.param('Note {a}:\n```json\n{"a": "x"}\n```', {"a": "x"},
+                 id="prose-brace-then-colon-before-block"),
+    # An array block before the JSON block — one with no object inside
+    # it: the first block wins, and an array is never unwrapped.
+    pytest.param('```\n[1, 2]\n```\n```json\n{"second": 2}\n```',
+                 {}, id="array-block-then-json-block"),
+    # The same array inside a fence, with text after it inside the
+    # fence: its braces are not rescued either.
+    pytest.param('```json\n[{"a": "x ``` y"}] trailing\n```', {},
+                 id="fenced-array-backticks-in-string-then-text"),
+    # An empty array is a reply too: the fence after it opens nothing.
+    pytest.param('[] ``` {"second": 2}', {},
+                 id="empty-array-then-stray-fence-then-object"),
+    # The reply opens like JSON and its fence sits inside a string
+    # value, whatever brace or escaped quote that string holds.
+    pytest.param('{"a": "x}``` {"second": 2}', {},
+                 id="brace-inside-string-then-fence-then-object"),
+    pytest.param('{"a": "x\\"}``` {"second": 2}', {},
+                 id="escaped-quote-inside-string-then-fence-then-object"),
+    # More backtick runs than the parser tries fences for: still the
+    # whole object, through the outermost braces.
+    pytest.param('```json\n{"cover_letter": "' + "```code``` here. " * 50
+                 + '"}\n```',
+                 {"cover_letter": "```code``` here. " * 50},
+                 id="hundred-backtick-runs-in-a-string"),
+]
+
+#: Replies main reads and this parser does not, on purpose. Each carries
+#: a bracket before its first fence and a fenced block after it, and
+#: nothing in the text tells that bracket from a verdict followed by a
+#: stray fence. They come back {}, never the object behind the fence:
+#: a decoy would be the worse miss. All four are "prose containing
+#: braces" in the work order's list of known limits.
+KNOWN_LIMIT_ROWS = [
+    pytest.param('```\nSome notes {in braces}.\n```\n```json\n{"a": "x"}\n```',
+                 id="notes-with-braces-before-block"),
+    pytest.param('The schema is {"unsupported": []}. Verdict:\n```json\n'
+                 '{"unsupported": [{"claim": "c"}]}\n```',
+                 id="object-in-prose-before-block"),
+    pytest.param('It is {} when clean. Verdict:\n```json\n'
+                 '{"unsupported": [{"claim": "c"}]}\n```',
+                 id="empty-object-in-prose-before-block"),
+    pytest.param('Returns {unsupported: list}. Verdict:\n```json\n'
+                 '{"unsupported": [{"claim": "c"}]}\n```',
+                 id="colon-brace-group-in-prose-before-block"),
 ]
 
 
@@ -131,6 +274,28 @@ def test_ac_1(reply, expected):
     never closed: backticks inside the text never cost the reply or part
     of it."""
     assert AIService._parse_json(reply) == expected
+
+
+@pytest.mark.parametrize("reply", KNOWN_LIMIT_ROWS)
+def test_ac_1_known_limits_fail_closed(reply):
+    """The replies main reads and this parser does not come back {},
+    never another object. A change here is a change to the work order's
+    list of known limits and belongs in its part F record."""
+    assert AIService._parse_json(reply) == {}
+
+
+def test_ac_1_a_wall_of_fences_costs_no_time():
+    """The parser tries each of a block's next fences as its end. Without
+    a cap a malformed reply made of fences cost time that grew with the
+    square of its length — 5.3 seconds for this one, measured on
+    2026-12-30, against 0.04 ms on main. The reply still has no answer;
+    it must just not stall the worker that reads it."""
+    reply = '```json\n{"a": "x' + "\n```" * 20000
+    assert len(reply) > 75000
+    started = time.perf_counter()
+    assert AIService._parse_json(reply) == {}
+    elapsed = time.perf_counter() - started
+    assert elapsed < 1.0, f"a wall of fences took {elapsed:.2f} s"
 
 
 # ── AC-2 ────────────────────────────────────────────────────────────────
@@ -157,6 +322,97 @@ LOG_ROWS = [
     # still logs it, as today, beside part E's single repair warning.
     pytest.param('```json\n{"a": "x\\_y"} trailing\n```', {"a": "x_y"},
                  1, 1, id="braces-rescue-still-logs-error"),
+    # Review round 1: a block that opens after prose on the same line, or
+    # closes on the JSON's own line, is found by the block itself — no
+    # rescue, so no ERROR, as on main. The last row came back as the
+    # object AFTER the block, and logged nothing at all.
+    pytest.param('Here it is: ```json\n{"a": "x"}\n```', {"a": "x"},
+                 0, 0, id="opener-after-prose-json"),
+    pytest.param('A: ```json\n{"a": "x"}\n```\nB: ```json\n{"b": 2}\n```',
+                 {"a": "x"}, 0, 0, id="two-mid-line-blocks-first-wins"),
+    pytest.param('Here: ```json\n{"unsupported": [{"claim": "c"}]}\n```\n'
+                 '{"unsupported": []}',
+                 {"unsupported": [{"claim": "c"}]}, 0, 0,
+                 id="object-after-block"),
+    pytest.param('```json\n{"a": "x"} ```\nfill in {name}', {"a": "x"},
+                 0, 0, id="closer-on-json-line"),
+    pytest.param('```json{"a": "x"} ``` fill in {name}', {"a": "x"},
+                 0, 0, id="one-line-block"),
+    # The block is read behind fences that sit inside a string value, up
+    # to its closing one: no rescue, so no ERROR — as main reads a fenced
+    # reply whose strings are plain.
+    pytest.param("```json\n" + REPLY_1 + "\n```", REPLY_1_OBJECT, 0, 0,
+                 id="json-fence"),
+    pytest.param('```json\n{"cover_letter": "Run:\n```\nnpm test\n```\n'
+                 'then call me.", "n": 1}\n```',
+                 {"cover_letter": "Run:\n```\nnpm test\n```\nthen call me.",
+                  "n": 1}, 0, 0, id="own-line-fences-inside-a-string"),
+    pytest.param('```json\n{"cover_letter": "' + "```code``` here. " * 10
+                 + '"}\n```',
+                 {"cover_letter": "```code``` here. " * 10}, 0, 0,
+                 id="twenty-backtick-runs-in-a-string"),
+    pytest.param('````json\n{"a": "x"}\n```', {"a": "x"}, 0, 0,
+                 id="four-backtick-opener"),
+    # A block with no bracket is passed over and the JSON block read as
+    # the block: main read these without an ERROR, and so does this.
+    pytest.param('```\nprint(1)\n```\n```json\n{"a": "x"}\n```',
+                 {"a": "x"}, 0, 0, id="code-block-before-block"),
+    pytest.param('```\nSome notes.\n```\n```json\n{"a": "x"}\n```',
+                 {"a": "x"}, 0, 0, id="notes-block-before-block"),
+    pytest.param('```\nUnclosed notes\n```json\n{"a": "x"}\n```',
+                 {"a": "x"}, 0, 0, id="unclosed-notes-before-block"),
+    pytest.param('Use ``` for code.\n```json\n{"a": "x"}\n```',
+                 {"a": "x"}, 0, 0, id="backticks-in-prose-before-block"),
+    pytest.param('The ```json``` block:\n```json\n{"a": "x"}\n```',
+                 {"a": "x"}, 0, 0, id="json-markers-in-prose-before-block"),
+    pytest.param('```\n{"first": 1}\n```\n```json\n{"second": 2}\n```',
+                 {"first": 1}, 0, 0,
+                 id="plain-block-then-json-block-first-wins"),
+    # The walk stops at the first block that could be JSON. This one is
+    # cut off, so the reply has no answer and the clean block behind it
+    # is never read: {} after one ERROR.
+    pytest.param('```\n{"a": "x"\n```\n```json\n{"second": 2}\n```', {},
+                 1, 0, id="cut-off-block-then-object"),
+    # The JSON began before the fence: nothing after it is tried, and
+    # the whole reply's braces span two objects.
+    pytest.param('{"a": "x"}\n```\n{"second": 2}', {}, 1, 0,
+                 id="object-then-stray-fence-then-object"),
+    pytest.param('[{"a": "x ``` y"}] thanks!', {}, 1, 0,
+                 id="array-backticks-in-string-then-prose"),
+    pytest.param('{"a": "x ``` y"}\nThanks', {"a": "x ``` y"}, 1, 0,
+                 id="bare-backticks-in-string-then-prose"),
+    # An array is told by the reply's FIRST bracket. This reply's first
+    # bracket opens its object; the array is a value inside it, and the
+    # rescue still reads the object.
+    pytest.param('Here it is:\n{"score": 85, "matched_skills": ["Python"]}'
+                 ' trailing\n```',
+                 {"score": 85, "matched_skills": ["Python"]}, 1, 0,
+                 id="array-inside-object-then-stray-fence"),
+    # A fence that is never closed runs to the end of the reply, as the
+    # block itself: no rescue, so no ERROR. Main cut the last character
+    # off and logged one.
+    pytest.param('```json\n{"a": "x"}', {"a": "x"}, 0, 0,
+                 id="unclosed-json-fence"),
+    pytest.param('```\n{"a": "x"}', {"a": "x"}, 0, 0,
+                 id="unclosed-plain-fence"),
+    # A bracket in the prose before the fence keeps the whole reply's
+    # braces from spanning one object; the fenced text's braces still
+    # rescue the block, as main's did.
+    pytest.param('For {name}: ```json\n{"a": "x\\_y"} trailing\n```',
+                 {"a": "x_y"}, 1, 1, id="brace-in-prose-braces-rescue"),
+    # A citation in the prose is not the reply's JSON begun: the block
+    # is read, with no ERROR, as on main.
+    pytest.param('As shown in [1]:\n```json\n{"a": "x"}\n```',
+                 {"a": "x"}, 0, 0, id="array-in-prose-before-block"),
+    pytest.param('{"a": 1 "b": 2}\n```\n{"second": 2}', {}, 1, 0,
+                 id="malformed-object-then-stray-fence-then-object"),
+    # The whole reply is tried first, its braces too, so when nothing
+    # parses the last attempt is the fenced text's. Here that is the
+    # one that repaired a backslash, and part E's single warning says
+    # so. The whole reply's braces stop at the prose brace first and
+    # repair nothing.
+    pytest.param('For {name}: ```json\n{"a": "x\\_y"}{"k": "v"}', {}, 1, 1,
+                 id="warning-counts-describe-the-last-fenced-attempt"),
 ]
 
 
@@ -236,6 +492,130 @@ def test_ac_3(monkeypatch):
     # is still a format failure, never a verdict.
     with pytest.raises(ValueError, match="Unparseable JSON"):
         _judge(monkeypatch, JUDGE_BACKTICK_REPLY_CUT)
+
+
+#: Review round 1, through the judge: a fenced verdict that does not open
+#: at the start of its line, and what follows its block. The second and
+#: third replies end with the very object that reads as a clean verdict.
+JUDGE_FENCED_VERDICTS = [
+    pytest.param('Here: ```json\n{"unsupported": [{"claim": "c"}]}\n```\n'
+                 'A clean one would be {"unsupported": []}',
+                 [{"claim": "c"}], id="prose-with-braces-after-block"),
+    pytest.param('Here: ```json\n{"unsupported": [{"claim": "c"}]}\n```\n'
+                 '{"unsupported": []}',
+                 [{"claim": "c"}], id="object-after-block"),
+    pytest.param('A: ```json\n{"unsupported": [{"claim": "c"}]}\n```\n'
+                 'B: ```json\n{"unsupported": []}\n```',
+                 [{"claim": "c"}], id="two-mid-line-blocks-first-wins"),
+    pytest.param('```json\n{"unsupported": [{"claim": "c"}]} ```\n'
+                 'fill in {name}',
+                 [{"claim": "c"}], id="closer-on-json-line"),
+]
+
+
+@pytest.mark.parametrize("reply,expected", JUDGE_FENCED_VERDICTS)
+def test_ac_3_a_fenced_verdict_is_read_whatever_sits_around_it(
+        monkeypatch, reply, expected):
+    """A flagged document is reported as flagged from its own block, on one
+    call: neither the line the fence shares with prose nor what follows
+    the block turns the verdict into the clean one."""
+    calls, unsupported = _judge(monkeypatch, reply)
+    assert unsupported == expected
+    assert len(calls) == 1
+
+
+def _judge_must_raise(monkeypatch, reply):
+    """judge_fabrication on the reply, with _complete patched to return
+    THAT reply: the format failure it must raise, on one call."""
+    calls = _patch_complete(monkeypatch, reply)
+    with pytest.raises(ValueError, match="Unparseable JSON"):
+        _svc().judge_fabrication(CV_TEXT, "PROFESSIONAL SUMMARY\ndoc")
+    assert len(calls) == 1, (
+        f"the judge raises on an unreadable verdict and never re-asks "
+        f"(got {len(calls)} _complete calls)"
+    )
+
+
+#: A verdict's block that is cut off, with the clean verdict after it —
+#: bare, in prose with braces, behind a closer on its own line.
+CUT_OFF_THEN_CLEAN = [
+    pytest.param(('Here: ```json\n{"unsupported": [{"claim": "c"\n```\n'
+                 '{"unsupported": []}'), id="object-after-block"),
+    pytest.param(('Here: ```json\n{"unsupported": [{"claim": "c"\n```\n'
+                 'A clean one would be {"unsupported": []}'),
+                 id="prose-with-braces-after-block"),
+    pytest.param(('```json\n{"unsupported": [{"claim": "c"} ```\n'
+                 '{"unsupported": []}'), id="closer-on-json-line"),
+    pytest.param('```\n{"unsupported": [{"claim": "c"\n```\n```json\n'
+                 '{"unsupported": []}\n```', id="plain-block-then-json-block"),
+]
+
+
+@pytest.mark.parametrize("reply", CUT_OFF_THEN_CLEAN)
+def test_ac_3_a_cut_off_fenced_verdict_never_reads_clean(monkeypatch, reply):
+    """FAIL CLOSED: the verdict's own block is cut off and the text after
+    it spells a clean verdict. The reply has no verdict to give, so the
+    judge raises — it never returns the clean list."""
+    _judge_must_raise(monkeypatch, reply)
+
+
+#: The flagged verdict whole, then a fence that opens nothing, then the
+#: clean verdict — the shape the first head read as clean, with no log
+#: line at all.
+STRAY_FENCE_THEN_CLEAN = [
+    pytest.param('{"unsupported": [{"claim": "c"}]}\n```\n'
+                 '{"unsupported": []}', id="stray-plain-fence"),
+    pytest.param('{"unsupported": [{"claim": "c"}]}\n```json\n'
+                 '{"unsupported": []}\n```', id="stray-json-fence"),
+    pytest.param('{"unsupported": [{"claim": "c"}]} done\n```\n'
+                 '{"unsupported": []}', id="word-after-verdict"),
+    pytest.param('{"unsupported": [{"claim": "c"} "x": 1}\n```\n'
+                 '{"unsupported": []}', id="malformed-verdict"),
+]
+
+
+@pytest.mark.parametrize("reply", STRAY_FENCE_THEN_CLEAN)
+def test_ac_3_a_stray_fence_never_turns_a_verdict_clean(monkeypatch, reply):
+    """FAIL CLOSED: the text before the fence spells one verdict and the
+    text after it another, so the reply has none: the judge raises, it
+    never returns the clean list."""
+    _judge_must_raise(monkeypatch, reply)
+
+
+#: A tailor reply behind a code block, and one whose letter quotes a
+#: hundred runs of code.
+LETTER_100 = "```code``` here. " * 50
+TAILOR_BEHIND_CODE_REPLY = (
+    '```\ngit status\n```\n```json\n'
+    '{"cover_letter": "I run ```git status``` before every commit.", '
+    '"tailored_cv": "PROFESSIONAL SUMMARY\\nFullstack developer.", '
+    '"changes_summary": ["Flyttade fram din Python-erfarenhet."]}\n```'
+)
+TAILOR_BEHIND_CODE_EXPECTED = {
+    "cover_letter": "I run ```git status``` before every commit.",
+    "tailored_cv": "PROFESSIONAL SUMMARY\nFullstack developer.",
+    "changes_summary": ["Flyttade fram din Python-erfarenhet."],
+}
+
+
+@pytest.mark.parametrize("reply,expected", [
+    pytest.param(TAILOR_BEHIND_CODE_REPLY, TAILOR_BEHIND_CODE_EXPECTED,
+                 id="code-block-before-block"),
+    pytest.param('```json\n{"cover_letter": "' + LETTER_100
+                 + '", "tailored_cv": "CV."}\n```',
+                 {"cover_letter": LETTER_100, "tailored_cv": "CV.",
+                  "changes_summary": []},
+                 id="hundred-backtick-runs-in-the-letter"),
+])
+def test_ac_3_the_whole_letter_reaches_the_seeker(monkeypatch, reply,
+                                                  expected):
+    """Through the tailor: the JSON block behind a code block, and a
+    letter that quotes a hundred runs of code, reach the seeker whole on
+    one call. On main both cost three _complete calls and raised — a
+    failed draft (measured on 737249c, 2026-12-30)."""
+    calls, out = _tailor(monkeypatch, reply)
+    assert out == expected
+    assert len(calls) == 1
 
 
 # ── AC-4 ────────────────────────────────────────────────────────────────

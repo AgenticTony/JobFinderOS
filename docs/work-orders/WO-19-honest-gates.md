@@ -191,23 +191,95 @@ model reply never cost the reply, or part of it.
   `{"k": "v"}`, a dict the caller never asked for and cannot tell from
   the reply it asked for.
 - The fix is the order of the texts tried: the whole reply first, then
-  its fenced block — a fence is a LINE, so backticks mid-string are
-  content, and an opening fence that is never closed runs to the end of
-  the reply — then the outermost braces of the text last tried, as
-  before. The parse-failure ERROR is logged only when neither the whole
-  reply nor its fenced block parsed; a rescue by the outermost braces
-  after that still logs it, as it always did. Part D's repair, part E's
-  cleaning and the single structure-only warning apply to every attempt
-  exactly as before, and the counts still describe the attempt behind
-  the returned result.
-- Known limits, accepted: a fenced or prose-wrapped reply whose own text
-  contains a complete fenced JSON array still returns `{}` (the array's
-  own fence line is read as the reply's closing fence); backticks in the
-  text of a reply that is followed or preceded by prose containing
-  braces still lose the reply — the outermost-braces rescue spans the
-  prose and fails, as it did before, and a reply with no backticks in it
-  fails the same way; a reply nested more than about 1,000 levels deep
-  still dies on RecursionError.
+  its fenced block, then the outermost braces of the whole reply and of
+  each fenced text, in that order. The parse-failure ERROR is logged
+  only when neither the whole reply nor its fenced block parsed; a
+  rescue by the outermost braces after that still logs it, as it always
+  did. Part D's repair, part E's cleaning and the single structure-only
+  warning apply to every attempt exactly as before, and the counts
+  still describe the attempt behind the returned result.
+- How the fenced block is found (review round 1, 2026-12-30). The first
+  head saw a fence only at the start of a line, so it missed an opening
+  fence after prose on the same line (`Here it is: ```json`, `>
+  ```json`), took the closing fence for the opener and returned what
+  came AFTER the block — through the judge, a clean verdict behind a
+  flagged one. Main reads every one of those replies.
+  - A fence is a marker, not a line. Three or more backticks open one
+    wherever they sit, with or without the info string `json`, and one
+    closes a block wherever it sits, on its own line or on the JSON's
+    own.
+  - The first fence whose block contains a bracket opens the JSON
+    block. A fence whose block holds none — a code sample, a note, a
+    run of backticks in prose — is passed over, and no fence beyond the
+    first block that could be the reply's is reached. The first block
+    wins, as two ```json blocks always did: a later ```json fence no
+    longer takes the block over from an earlier one.
+  - The block ends at each of its next 64 fences in turn and at the end
+    of the reply. Only the right one leaves valid JSON, so backticks
+    inside a string value cost nothing wherever they sit, and a fence
+    that is never closed runs to the end of the reply. The cap bounds
+    the work: without it a malformed reply made of fences took time
+    that grew with the square of its length (5.3 seconds for 80 KB,
+    measured; about a millisecond with it).
+  - The block is read only when the reply's JSON did not begin before
+    the first fence: when the text before it opens like JSON, or holds
+    a bracket followed by its first quoted key or string, an empty
+    object, or a key of any spelling — a colon before the brace group
+    closes. A brace group in prose (`{name}`) holds none of those. Then
+    the fence sits inside the JSON or closes it, and what
+    follows it is not the answer. An array reply that carries a fence
+    is not rescued from the whole reply's braces either: that rescue,
+    new in the first head, handed back one object from inside the array
+    (`[{"a": "x ``` y"}] thanks!`, and the same array inside a fence
+    with text after it) where main returns `{}`. From the fenced text's
+    braces as from the whole reply's.
+- Measurement (2026-12-30: main at 737249c, the first head at 19aa4d7
+  and this fix, run on the same built replies; each was written with
+  the one object it spells, and odd shapes are weighted on purpose, so
+  the shares are not production frequencies). Wrong object returned on
+  61,537 valid replies, on 7,707 cut-off ones, on 1,080 malformed but
+  balanced ones and on 17 that place a clean verdict beside the flagged
+  one: main 3,437, 818, 72 and 3; the first head 8,246, 1,485, 66 and
+  10; this fix 0 every time. On 12.1 million random replies, 2.5
+  million of them with exactly one possible answer, this fix returned
+  another object 0 times and main 148,782 times, and lost none of the
+  answers main found. Where main and this fix both read the reply
+  (13,040 of the built ones) the log records are the same.
+- Known limits, accepted:
+  - From the contract, still true: backticks in the text of a reply
+    that is followed or preceded by prose containing braces lose the
+    reply — the outermost-braces rescue spans the prose and fails, as
+    it did before, and a reply with no backticks in it fails the same
+    way.
+  - From the contract, no longer true: a reply whose own text contains
+    a complete fenced JSON array is read whole like any other; only
+    the fence that closes valid JSON ends its block.
+  - New with this fix, against main and against the first head. Four
+    shapes come back `{}` where both read the block. A plain-fenced
+    block whose text holds a bracket but no JSON (`Some notes {in
+    braces}.`) before a ```json block: main reads 448 built replies of
+    that shape and the first head 1,050. An object in the prose before
+    the block (`The schema is {"unsupported": []}.`). An empty one
+    there (`It is {} when clean.`). A brace group with a colon in it
+    (`Returns {unsupported: list}.`) — nothing tells it from JSON that
+    began and broke, which is how it closed the last wrong answer this
+    fix could give: `{unsupported: []}`, a stray fence and another
+    object handed back that other object. For the first: every rule
+    tried that let a later ```json fence take the block over returned
+    a wrong object on hundreds to over two thousand built replies. For
+    the other three, the decoy is the worse miss.
+  - New with this fix: a block is closed by one of its first 64 fences
+    or by none, so a block with 32 or more backtick runs inside its
+    strings is read through the outermost braces, with one ERROR, and
+    not as the block. Up to 31 runs are read as the block.
+  - Not changed by part F: an array reply with text after it is still
+    unwrapped to the object inside it when nothing in it carries
+    backticks (`[{"a": 1}] thanks!`, and `[{"a": 1}] trailing` inside a
+    fence) — on main as here, so AC-2's sentence that an array is never
+    unwrapped does not hold for those two. Also as before: a fence whose
+    info string is not `json` (` ```JSON `) is read through the
+    outermost braces with one ERROR; a reply nested more than about
+    1,000 levels deep still dies on RecursionError.
 - Accepted change: a reply with an unclosed fence and one surplus
   character after its JSON. Today it parses only because the code cuts
   the last character by accident; it may return `{}`. Measured after
