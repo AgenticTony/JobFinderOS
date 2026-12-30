@@ -75,8 +75,15 @@ def _resolve_unicode_font() -> Optional[str]:
     return None
 
 
-def _has_true_type_outlines(path: str) -> bool:
-    """True when the font file's outlines are TrueType (a `glyf` table).
+def _has_true_type_outlines(path: str) -> Optional[bool]:
+    """True when the font file's outlines are TrueType (a `glyf` table),
+    False when they are not, and None when the file could not be opened
+    at all — three answers, because a file that never opened must never
+    also be reported as an outline problem: the check never ran. The
+    open failure is logged HERE, once, with the library's reason, so the
+    caller skips a None without saying another word (J-7 follow-up: this
+    used to return False for it, and a font that could not be opened was
+    accused of having no glyf outlines in a second warning).
 
     A .ttc collection is judged on its first face, the one fpdf2 loads.
     A candidate without TrueType outlines is NOT usable as a fallback:
@@ -88,7 +95,7 @@ def _has_true_type_outlines(path: str) -> bool:
         font = TTFont(path, fontNumber=_TTC_FACE_INDEX, lazy=True)
     except Exception as e:
         logger.warning("Fallback font %s could not be opened (%s); skipped", path, e)
-        return False
+        return None
     try:
         return "glyf" in font
     finally:
@@ -133,12 +140,21 @@ class _UnicodePDF(FPDF):
         outlines is skipped, never an error: a candidate that cannot be
         used only costs the glyphs it would have added, while an
         exception raised here would be caught by __init__ and drop the
-        WHOLE render to the latin-1 core font."""
+        WHOLE render to the latin-1 core font.
+
+        An unusable candidate is reported with exactly ONE warning that
+        names the real reason (J-7 follow-up): a file that could not be
+        opened already got its warning from the outline probe, so it is
+        skipped here in silence — it was never opened, so it has no
+        outline verdict to report."""
         families: List[str] = []
         for index, path in enumerate(FALLBACK_FONT_CANDIDATES):
             if not os.path.exists(path):
                 continue
-            if not _has_true_type_outlines(path):
+            outlines = _has_true_type_outlines(path)
+            if outlines is None:
+                continue
+            if not outlines:
                 logger.warning(
                     "Fallback font %s has no TrueType (glyf) outlines; "
                     "skipped (fpdf2 2.8.8 renders a CFF-outline font's "
