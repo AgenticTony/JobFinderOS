@@ -122,7 +122,8 @@ REPLY_ROWS = [
     # A prose-led reply: the braces are extracted from the ORIGINAL text,
     # and the extract is repaired the same way, once.
     pytest.param('Here it is: {"a": "x\\_y"}', {"a": "x_y"}, id="prose-led"),
-    # A fenced reply is unfenced first, then takes the same two parses.
+    # A fenced reply takes the same parses as any other: the whole reply
+    # first, then its fenced block, then the outermost braces.
     pytest.param('```json\n{"a": "x\\_y"}\n```', {"a": "x_y"}, id="fenced"),
     # Valid escapes are untouched: each decodes exactly as the JSON
     # specification says, beside the invalid one.

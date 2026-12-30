@@ -676,6 +676,182 @@ def _sanitize_reply_strings(obj: Any) -> Tuple[Any, int, int]:
     return obj, 0, 0
 
 
+#: WO-19 part F: a markdown code fence, as a MARKER. Three or more
+#: backticks make a fence whether an info string follows (```json) or
+#: not, and wherever they sit: alone on their line, after prose on the
+#: same line ("Here it is: ```json"), inside a blockquote or a list item.
+#: A fence closes one wherever it sits too, on its own line or on the
+#: JSON's own. Backticks inside a JSON string value are content, not a
+#: fence: the text up to them is not valid JSON, so they never end the
+#: block. Until part F the fence was hunted with find() over a reply that
+#: was cut BEFORE it was parsed, so backticks inside a valid reply's own
+#: text cut it and lost it.
+_FENCE = "```"
+#: The one info string the parser knows: what follows it is the block.
+_INFO_STRING = "json"
+#: How many later fences are tried as the block's end. A block is closed
+#: by one of its first few fences or by none: a reply that runs to more
+#: than this many is a wall of backticks, and trying each one would cost
+#: time that grows with the square of the reply's length. Past the cap the
+#: text to the end of the reply is still tried, then the outermost braces.
+_MAX_BLOCK_ENDS = 64
+
+
+def _outermost_braces(text: str) -> Optional[str]:
+    """The text from its first { to its last }, or None when it has none.
+
+    Found with find and rfind: a pattern that rescans the rest of the
+    text for every brace it cannot close costs time that grows with the
+    square of the text's length.
+    """
+    start, end = text.find("{"), text.rfind("}")
+    return text[start:end + 1] if -1 < start < end else None
+
+
+def _opens_array(text: str) -> bool:
+    """True when the text's first bracket opens an array, not an object
+    — wherever prose or a fence sits before it."""
+    first = min((p for p in (text.find("["), text.find("{")) if p != -1),
+                default=-1)
+    return first != -1 and text[first] == "["
+
+
+#: What follows the bracket a JSON value opens with: its first quoted
+#: key or string, an empty object, a key of any spelling (a colon before
+#: the group closes). A brace group in prose holds none of these.
+_JSON_START_RE = re.compile(r'[\[{]\s*"|\{\s*\}|\{[^{}]*:')
+
+
+def _json_before_fence(head: str) -> bool:
+    """True when a JSON object or array already began in the text before
+    a reply's first fence: the text opens like one, or a bracket in it
+    is followed by what opens a JSON value — a quoted key or string, an
+    empty object, a key of any spelling (_JSON_START_RE). A brace group
+    in prose (`{name}`) holds none of that.
+
+    The reply's JSON began there, so the fence sits inside it or closes
+    it. It opens nothing, and what follows it is not the reply's answer.
+    """
+    return head[:1] in ("{", "[") or _JSON_START_RE.search(head) is not None
+
+
+def _complete_block(text: str, opening: int,
+                    strict: bool = False) -> Optional[int]:
+    """The fence that closes the complete block opening at ``opening``
+    (the end of the reply when the block runs to it), or None when the
+    block is cut off or malformed.
+
+    A block is complete when one JSON value can be read in it up to one
+    of its fences or to the end of the reply: the object in its outermost
+    braces — the block's own, whatever info word, code or prose sits
+    before it. A block with no brace of its own before its first fence is
+    complete only when the block itself is that one value: a bare array,
+    parsed as it is written. Its outermost braces would not be its — a
+    code sample like ``x = d["k"]`` has none, so the braces found would
+    be the next block's, past the fence. With ``strict`` nothing of a
+    string or a JSON value may precede the block's first bracket — no
+    quote, no closing bracket: a ```json block is JSON from its first
+    bracket, behind an info word at most, and the text after its
+    backticks inside a string value is not.
+    """
+    end = opening
+    bare_array = "{" not in text[opening:].split(_FENCE, 1)[0]
+    for _ in range(_MAX_BLOCK_ENDS):
+        end = text.find(_FENCE, end)
+        if end == -1:
+            end = len(text)
+        block = text[opening:end].strip()
+        braces = block if bare_array else _outermost_braces(block) or "{"
+        if strict and re.search(r'["}\]]', re.split(r"[\[{]", block, 1)[0]):
+            braces = "{"
+        try:
+            _loads_repairing_stray_escapes(braces)
+        except json.JSONDecodeError:
+            if end == len(text):
+                return None
+            end += len(_FENCE)
+            continue
+        return end
+    return None
+
+
+def _fenced_blocks(text: str) -> Optional[List[str]]:
+    """The texts the reply's code fence could be holding, innermost
+    first; nothing ([]) when the reply carries no fence or when its JSON
+    began before the first one; None when the reply has no answer at
+    all (below).
+
+    A ```json fence whose block holds a bracket opens the JSON block,
+    wherever it sits. Any other fence opens it only when its block
+    starts like JSON (_JSON_START_RE): a block that does not — a code
+    sample, a letter, a note with braces in it, a run of backticks in
+    prose — is passed over. Of the blocks that start like JSON, the
+    first wins, with one exception, as on main: one that is COMPLETE
+    gives way to the ```json block behind it (_complete_block). That
+    block is looked for from the fence that closes the complete one,
+    which can be its own opening fence: a block left open ends where
+    the ```json block begins.
+
+    The ```json block behind must be JSON from its first bracket and
+    complete up to one of its fences or to the end of the reply
+    (_complete_block, strict). When it cannot be read that way — cut
+    off, malformed, or with its backticks inside a string value and
+    string text after them — the reply has no answer: None, so that
+    nothing in it is rescued, never the block in front. A JSON block
+    that is itself cut off or malformed stays the block, and nothing
+    behind it is ever read.
+
+    The content starts just after the marker and ends at each of its
+    next _MAX_BLOCK_ENDS fences in turn, and at the end of the reply:
+    only the right one leaves valid JSON, so backticks inside a string
+    value cost nothing, and a model that ran out of reply does not lose
+    its JSON to the missing fence.
+    """
+    fence = text.find(_FENCE)
+    if fence == -1 or _json_before_fence(text[:fence].strip()):
+        return []
+    while True:
+        run_end = fence
+        while run_end < len(text) and text[run_end] == "`":
+            run_end += 1
+        opening = (run_end + len(_INFO_STRING)
+                   if text.startswith(_INFO_STRING, run_end) else run_end)
+        labelled = opening != run_end
+        closing = text.find(_FENCE, opening)
+        if closing == -1:
+            break
+        segment = text[opening:closing]
+        if labelled and ("{" in segment or "[" in segment):
+            break
+        if not labelled and _JSON_START_RE.search(segment):
+            end = _complete_block(text, opening)
+            if end is not None:
+                # From that fence: it can be the ```json block's own opening fence.
+                after = text.find(_FENCE + _INFO_STRING, end)
+                if after != -1:
+                    after += len(_FENCE) + len(_INFO_STRING)
+                    if text[after:].strip():
+                        if _complete_block(text, after, True) is None:
+                            return None
+                        opening = after
+            break
+        fence = closing
+    blocks: List[str] = []
+    end = opening
+    while len(blocks) < _MAX_BLOCK_ENDS:
+        closing = text.find(_FENCE, end)
+        if closing == -1:
+            break
+        block = text[opening:closing].strip()
+        if block:
+            blocks.append(block)
+        end = closing + len(_FENCE)
+    tail = text[opening:].strip()
+    if tail:
+        blocks.append(tail)
+    return blocks
+
+
 class AIService:
     """Service for AI profile extraction and job matching using GLM via Z.ai."""
 
@@ -1599,16 +1775,40 @@ An empty list means the document is faithful."""
     def _parse_json(text: str) -> Dict[str, Any]:
         """Parse one AI reply into the dict its caller reads.
 
-        A reply inside a markdown code fence is unfenced first. The text
-        is parsed then, and when that fails the outermost braces of it are
-        tried once; a parse that fails on an invalid string escape is
-        retried once on a repaired copy (WO-19 part D). Whatever parses
-        has every string cleaned, at any depth: a control character other
-        than tab, line feed and carriage return is removed, a lone
-        surrogate replaced by U+FFFD (WO-19 part E). The call logs at most
-        one WARNING, when the attempt behind the returned result repaired
-        or cleaned anything — counts and code points, never the reply's
-        text.
+        The texts are tried in order: the whole reply, then the fenced
+        block when the reply's first fence opens one, then the outermost
+        braces of the whole reply and of each fenced text. The whole
+        reply comes first, so backticks inside a valid reply's own text —
+        a cover letter quoting code — cost nothing. Until part F the
+        fence came first: it was cut out at the first two runs of three
+        backticks anywhere, so such a reply was lost, and a fence inside
+        its text could hand back one inner object as the whole reply. The
+        block is now found by its fence markers (_fenced_blocks): a
+        ```json block, or the first block that starts like JSON — which
+        gives way to the ```json block behind it when it is complete, as
+        on main; when that block cannot be read, the reply has no answer
+        and nothing in it is rescued. The block runs from its opening
+        fence, wherever that sits, to the fence that closes valid JSON —
+        or to the end of the reply when none does — and it is read only
+        when the reply's JSON did not begin before that fence. A parse
+        that fails on an invalid string escape is retried once on a
+        repaired copy (WO-19 part D). Whatever parses has every string
+        cleaned, at any depth: a control character other than tab, line
+        feed and carriage return is removed, a lone surrogate replaced
+        by U+FFFD (WO-19 part E). The call logs at most one WARNING,
+        when the attempt behind the returned result repaired or cleaned
+        anything — counts and code points, never the reply's text — and
+        one ERROR only when neither the whole reply nor its fenced block
+        parsed.
+
+        Known limits, each in the work order's part F record: a first
+        block that starts like JSON and cannot be read gives no answer,
+        where main reads the ```json block behind it; behind a complete
+        block, a ```json marker that sits inside a string of a later
+        block and has one complete object after it is read like a
+        ```json block, and main reads the same object; and a clean
+        ```json block behind a flagged plain one reads clean, as on
+        main.
 
         Args:
             text: The raw reply text.
@@ -1617,22 +1817,24 @@ An empty list means the document is faithful."""
             The parsed reply with every string cleaned, or ``{}`` when
             nothing parsed or what parsed is not a dict.
         """
-        if "```json" in text:
-            start = text.find("```json") + 7
-            end = text.find("```", start)
-            text = text[start:end].strip()
-        elif "```" in text:
-            start = text.find("```") + 3
-            end = text.find("```", start)
-            text = text[start:end].strip()
-
         # strict=False: GLM routinely puts raw newlines/tabs INSIDE string
         # values (a cover letter's paragraph breaks). Strict mode rejected
         # them as "Invalid control character" and failed draft 41 on 3/3
         # attempts with finish=stop (2026-10-16, reproduced with no load).
         # The characters are content, not malformation.
         #
-        # WO-19 part D: both parses below repair invalid string escapes
+        # WO-19 part F: the whole reply is tried before any fence is cut
+        # out of it, so backticks inside a reply's own text cost nothing.
+        # A fence is a MARKER, not a line (_fenced_blocks above). The
+        # block runs from its opening fence, wherever that sits, to the
+        # fence that closes valid JSON, or to the end of the reply when
+        # none does. A complete plain block gives way to the ```json
+        # block behind it, as on main; when that block cannot be read,
+        # the reply has no answer. The ERROR is logged for the
+        # whole-reply and fenced-block failures alone — a rescue by the
+        # outermost braces after that still logs it, as it always did.
+        #
+        # WO-19 part D: every parse below repairs invalid string escapes
         # before giving up — the fallback extracts its braces from the
         # ORIGINAL text and repairs that extract the same way, once.
         # Every other error class keeps today's behaviour. The model
@@ -1644,29 +1846,53 @@ An empty list means the document is faithful."""
         # WO-19 part E: whatever parses has its strings cleaned — control
         # characters out, lone surrogates to U+FFFD — and the call logs
         # one warning when it changed anything.
-        try:
-            parsed, repair = _loads_repairing_stray_escapes(text)
-        except json.JSONDecodeError as e:
-            logger.error("Failed to parse GLM response as JSON: %s", e)
-            # Last resort: outermost braces, extracted from the ORIGINAL
-            # text. The counts in the single warning describe the text
+        blocks = _fenced_blocks(text)
+        # None: a ```json block sits behind a complete block and cannot
+        # be read. The reply has no answer — the whole reply is still
+        # tried, so that the ERROR names it, and nothing is rescued.
+        candidates = [text] if blocks is None else [text, *blocks]
+        parsed: Any = None
+        repair: Optional[_ReplyRepair] = None
+        failure: Optional[json.JSONDecodeError] = None
+        for candidate in candidates:
+            try:
+                parsed, repair = _loads_repairing_stray_escapes(candidate)
+                break
+            except json.JSONDecodeError as err:
+                failure = err
+                repair = getattr(err, "repair", None)
+        else:
+            # Neither the whole reply nor a fenced text parsed. A reply
+            # that parsed to something that is not a dict (an array, a
+            # bare string) is not a failure of the parse: it breaks out
+            # above and never reaches this ERROR.
+            logger.error("Failed to parse GLM response as JSON: %s", failure)
+            # Last resort: the outermost braces, extracted from the
+            # ORIGINAL whole reply and then from each fenced text, in the
+            # order they were tried. A text that opens like an array and
+            # carries a fence is not rescued, whichever text it is: that
+            # would hand back one object from inside the array
+            # (_opens_array), and main, which cut the fence out first,
+            # never did. Without a fence the rescue stays, as before
+            # part F. The counts in the single warning describe the text
             # that produced the returned result — the fallback's — so a
-            # backslash both attempts repaired is counted once; when
-            # nothing parses, they describe this last attempt and nothing
-            # else: one that repaired nothing logs no warning, even when
-            # the first attempt repaired something. With no braces to
-            # try, the first attempt is the last one.
-            repair = getattr(e, "repair", None)
-            match = re.search(r"\{[\s\S]*\}", text)
-            if match:
+            # backslash earlier attempts repaired too is counted once;
+            # when nothing parses, they describe the last attempt that
+            # had braces to try and nothing else: one that repaired
+            # nothing logs no warning, even when an earlier attempt
+            # repaired something.
+            for source in [] if blocks is None else candidates:
+                if _opens_array(source) and _FENCE in source:
+                    continue
+                braces = _outermost_braces(source)
+                if braces is None:
+                    continue
                 try:
-                    parsed, repair = _loads_repairing_stray_escapes(
-                        match.group(0))
+                    parsed, repair = _loads_repairing_stray_escapes(braces)
+                    break
                 except json.JSONDecodeError as fallback_err:
                     repair = getattr(fallback_err, "repair", None)
                     parsed = None
-            else:
-                parsed = None
         if not isinstance(parsed, dict):
             _log_reply_repair(repair)
             return {}
