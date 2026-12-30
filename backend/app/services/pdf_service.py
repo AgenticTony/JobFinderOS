@@ -75,20 +75,27 @@ def _resolve_unicode_font() -> Optional[str]:
     return None
 
 
-def _has_true_type_outlines(path: str) -> bool:
-    """True when the font file's outlines are TrueType (a `glyf` table).
+def _has_true_type_outlines(path: str) -> Optional[bool]:
+    """True when the font file's outlines are TrueType (a `glyf` table),
+    False when they are not, None when the file cannot be opened as a
+    font at all.
 
     A .ttc collection is judged on its first face, the one fpdf2 loads.
     A candidate without TrueType outlines is NOT usable as a fallback:
     with the pinned fpdf2 2.8.8 a CFF-outline font's runs extract as
     nothing at all for pdfplumber and as NUL-padded text for pypdf — a
     fallback that breaks the text layer it was adding glyphs to is worse
-    than no fallback, so the caller skips it (with a warning)."""
+    than no fallback, so the caller skips it (with a warning).
+
+    J-7 follow-up: the two failures are kept apart (None vs False) so the
+    caller warns about what actually happened, ONCE — a file that could
+    not be opened was never read far enough to have outlines, and it
+    used to be reported twice, second time for the wrong reason."""
     try:
         font = TTFont(path, fontNumber=_TTC_FACE_INDEX, lazy=True)
     except Exception as e:
         logger.warning("Fallback font %s could not be opened (%s); skipped", path, e)
-        return False
+        return None
     try:
         return "glyf" in font
     finally:
@@ -138,7 +145,13 @@ class _UnicodePDF(FPDF):
         for index, path in enumerate(FALLBACK_FONT_CANDIDATES):
             if not os.path.exists(path):
                 continue
-            if not _has_true_type_outlines(path):
+            outlines = _has_true_type_outlines(path)
+            if outlines is None:
+                # Already warned, with the real reason: the file could not
+                # be opened as a font at all — do not warn a second time,
+                # and not for a reason that is not what happened.
+                continue
+            if not outlines:
                 logger.warning(
                     "Fallback font %s has no TrueType (glyf) outlines; "
                     "skipped (fpdf2 2.8.8 renders a CFF-outline font's "
