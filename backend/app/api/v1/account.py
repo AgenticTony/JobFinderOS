@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_authenticated_user
-from app.core.database import get_db
+from app.core.database import SessionLocal, get_db
 from app.models import (
     AIUsage,
     Application,
@@ -19,14 +19,22 @@ from app.models import (
 from app.schemas.common import parse_json_list
 from app.services.cv_service import get_active_profile
 from app.services.storage import read_original_cv
+from app.users import WaitingPerson, get_authenticated_user_or_waiting
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+# A PLAIN def, and it must stay one: FastAPI runs it on a worker thread.
+# As an async def it awaited nothing, so the Supabase call and the DB
+# work ran on the event loop: every other request stood still for their
+# duration, and once their auth had drained the pool (5 + 10) this
+# route's own service session waited 30 s for a connection on the
+# blocked loop — 500 after the identity was already deleted.
 @router.delete("/account/delete", status_code=200)
-async def delete_account(
-    db: Session = Depends(get_db), user: User = Depends(get_authenticated_user)
+def delete_account(
+    db: Session = Depends(get_db),
+    user: "User | WaitingPerson" = Depends(get_authenticated_user_or_waiting),
 ):
     """Erase the account and every personal row: the Supabase identity,
     profile (+CV file), matches, drafts, applications, then the user row —
@@ -39,6 +47,18 @@ async def delete_account(
     are keyed by user id and become orphaned on Composio's side —
     teardown lands with the Composio send-path work (noted, not silently
     claimed).
+
+    Launch gate (launch-plan.md §0.3): this is the ONE route a person
+    still WAITING for a seat can use. Their erasure is the same order in
+    miniature — identity first (failure 503s with nothing changed, place
+    kept), then the single local fact that exists (the waitlist row:
+    left_at set, never deleted, so nobody behind shifts). After that
+    their still-valid token meets 401 everywhere, this route included.
+    The self-race is closed under the ADMISSION lock: if the person's
+    other request wins a seat inside this route's identity-erase window,
+    the local half notices (see _leave_waitlist) and runs the
+    seat-holder's erasure over the account that appeared — a 200
+    'erased' never leaves a live users row behind.
 
     ORDER (review round 2, 2026-09-08 — the retry path is the design
     constraint): the Supabase identity dies FIRST (email + password hash
@@ -56,7 +76,6 @@ async def delete_account(
     silent one.
     """
     uid = user.id
-    user_email = user.email  # capture before detaching
 
     from app.services import supabase_admin
 
@@ -68,7 +87,22 @@ async def delete_account(
         )
 
     try:
-        _erase_local_rows(db, user, uid, user_email)
+        if isinstance(user, WaitingPerson):
+            upgraded = _leave_waitlist(db, uid)
+            if upgraded is None:
+                # True of what happened: the person LEFT the queue (the
+                # row stays as a tombstone with left_at set, so nobody
+                # re-queues) — their login and personal data are deleted.
+                return {
+                    "status": "erased",
+                    "detail": "You have left the waiting list. Your login and "
+                    "all personal data have been deleted.",
+                }
+            # Admitted mid-erasure (the self-race): they HAVE an account
+            # now, and the identity above is already gone — erase it like
+            # any seat holder's.
+            user = upgraded
+        _erase_local_rows(db, user, uid, user.email)
     except Exception:
         # The identity is gone; the local half did not complete. The
         # user CAN still retry (row not yet tombstoned) — but if they
@@ -238,10 +272,24 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
     # is_active=False) turns that window into 401s (get_authenticated_
     # user) and carries no personal data: email is a non-deliverable
     # sentinel, display_name nulled, every FK child already deleted.
-    user.email = f"erased-{uid}@deleted.invalid"
-    user.display_name = None
-    user.is_active = False
-    db.commit()
+    # Launch gate (launch-plan.md §0.3): the tombstone write now runs on
+    # the SERVICE session. `users` carries no INSERT/UPDATE grant for the
+    # authenticated role anymore (rls_sql revokes both — the Data API
+    # round the signup cap), so a request-session UPDATE would die with
+    # permission denied on Postgres; the table owner (SessionLocal)
+    # bypasses RLS and holds the grant. Same statement, same step in the
+    # order, same failure handling — an exception here still leaves the
+    # route's alarm path with a retryable, un-tombstoned row.
+    svc = SessionLocal()
+    try:
+        tombstone = svc.get(User, uid)
+        if tombstone is not None:
+            tombstone.email = f"erased-{uid}@deleted.invalid"
+            tombstone.display_name = None
+            tombstone.is_active = False
+            svc.commit()
+    finally:
+        svc.close()
 
     from app.core.ratelimit import clear_user
     clear_user(uid)
@@ -278,6 +326,65 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
         manual_creators,
         deleted_files,
     )
+
+
+def _leave_waitlist(db: Session, uid) -> "User | None":
+    """The waiting person's local half of erasure (launch-plan.md §0.3).
+
+    No personal rows exist yet — no users row, no Profile, no CV — so the
+    only local fact is the waitlist row, and it becomes a TOMBSTONE
+    exactly like the users row does for a seat holder: left_at set, never
+    deleted. Deleting the row would shift everyone behind up a position
+    and then hand the uid a fresh place on its next request; the tombstone
+    instead makes that request 401 (app.services.signup_gate checks it
+    before the cap) and leaves the queue's ordering intact — the people
+    behind still move up one because position counts only rows ahead with
+    left_at NULL.
+
+    The check and the tombstone run on the SERVICE session
+    (signup_waitlist is a locked service table — no grant, no policy, so
+    no request session can write it) UNDER the admission lock, the same
+    single door every first sign-in goes through. That closes the
+    self-race: either this tombstone commits first and the concurrent
+    first sign-in re-reads left_at under the lock and 401s, or the sign-in
+    commits first and THIS sees the users row it created — in which case
+    the person was admitted while their erasure was in flight, and the
+    User is returned for the caller to run the seat-holder's erasure over
+    (the identity is already gone; leaving that row live would survive a
+    200 'erased' with the person's real email in it).
+
+    Idempotent — a row with left_at already set is left as-is.
+    """
+    from app.core.timeutil import utc_now
+    from app.models import SignupWaitlist
+    from app.services.signup_gate import take_admission_lock
+
+    svc = SessionLocal()
+    try:
+        take_admission_lock(svc)
+        if svc.get(User, uid) is not None:
+            # Admitted mid-erasure: release the lock (the cascade the
+            # caller is about to run needs no admission lock — the row
+            # exists and stays) and hand the seat-holder's path the
+            # account, re-fetched on the caller's request session.
+            svc.rollback()
+            return db.get(User, uid)
+        row = (
+            svc.query(SignupWaitlist)
+            .filter(
+                SignupWaitlist.supabase_uid == uid,
+                SignupWaitlist.left_at.is_(None),
+            )
+            .one_or_none()
+        )
+        if row is not None:
+            row.left_at = utc_now()
+            svc.commit()  # durable tombstone; releases the lock
+        else:
+            svc.rollback()  # nothing to write — just release the lock
+        return None
+    finally:
+        svc.close()
 
 
 @router.get("/account/export")

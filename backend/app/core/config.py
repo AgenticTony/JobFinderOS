@@ -194,6 +194,17 @@ class Settings(BaseSettings):
     SUPABASE_SERVICE_KEY: str = ""
     SUPABASE_STORAGE_BUCKET: str = "cvs"
 
+    # Launch gate (docs/marketing/launch-plan.md §0.3): the hard signup
+    # cap. A seat is a users row with is_active true; a person seen for
+    # the first time is admitted only while active seats + everyone still
+    # waiting (signup_waitlist) < cap, otherwise they join the queue and
+    # every signed-in route answers the waitlisted 403. Optional integer
+    # >= 0 (negative refuses to start); UNSET means the mode's default —
+    # 50 in production (DEBUG=false, render.yaml), no cap in development
+    # so existing local/test flows stay exactly as they were. 0 is a real
+    # cap of zero seats, never 'no cap'.
+    SIGNUP_CAP: int | None = None
+
     # Scraping
     SCRAPE_SOURCES: str = "arbeitnow,remotive,jobicy,workingnomads,jobtech"
     SCRAPE_TIMEOUT_SECONDS: int = 20
@@ -268,6 +279,17 @@ class Settings(BaseSettings):
         """Parse enabled scrape sources from comma-separated string."""
         return [s.strip().lower() for s in self.SCRAPE_SOURCES.split(",") if s.strip()]
 
+    def signup_cap(self) -> int | None:
+        """The effective signup cap, or None when there is none.
+
+        An explicit SIGNUP_CAP is taken literally (0 included — a real
+        cap of zero seats). Unset falls back to the launch-plan default:
+        50 seats in production, uncapped in development/tests, so the
+        existing DEBUG=true flows need no change."""
+        if self.SIGNUP_CAP is not None:
+            return self.SIGNUP_CAP
+        return None if self.DEBUG else 50
+
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=True)
 
     @model_validator(mode="after")
@@ -281,6 +303,17 @@ class Settings(BaseSettings):
         request could ever authenticate.)"""
         import logging
 
+        # Launch gate: a negative SIGNUP_CAP is nonsense in every mode
+        # (it would mean "refuse everyone including existing seats'
+        # revalidation arithmetic"), so both the API and the worker
+        # refuse to start on it — same fail-fast class as the guards
+        # below, but not DEBUG-gated.
+        if self.SIGNUP_CAP is not None and self.SIGNUP_CAP < 0:
+            raise ValueError(
+                f"SIGNUP_CAP must be an integer >= 0 (got {self.SIGNUP_CAP}) — "
+                "0 is a real cap of zero seats; unset means the mode's "
+                "default (50 in production, no cap in development)"
+            )
         if not self.DEBUG:
             if not self.SUPABASE_URL:
                 raise ValueError(

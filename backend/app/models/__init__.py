@@ -11,6 +11,7 @@ from app.models.outcome import GmailScanState, OutcomeProposal
 from app.models.profile import Profile
 from app.models.scrape_run import ScrapeRun
 from app.models.scrape_watermark import ScrapeWatermark  # noqa: F401
+from app.models.signup_waitlist import SignupWaitlist
 from app.models.system_lock import SystemLock  # noqa: F401
 from app.models.user import User
 
@@ -26,5 +27,6 @@ __all__ = [
     "GmailScanState",
     "OutcomeProposal",
     "ScrapeRun",
+    "SignupWaitlist",
     "User",
 ]

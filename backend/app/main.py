@@ -33,6 +33,7 @@ from app.core.config import settings
 from app.core.database import init_db
 from app.core.telemetry import init_sentry
 from app.services.scheduler import start_scheduler, stop_scheduler
+from app.services.signup_gate import WaitlistedError
 
 # Configure logging (TalentHive pattern)
 logging.basicConfig(
@@ -144,6 +145,29 @@ async def security_headers_middleware(request, call_next):
     return response
 
 
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """Global exception handler for unhandled errors (TalentHive pattern)."""
+    logger.error("Unhandled exception: %s", exc, exc_info=True)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+
+# Launch gate (launch-plan.md §0.3): the waitlisted 403 carries a body
+# FastAPI's HTTPException cannot render ({detail, code, position}), so
+# the admission gate raises its own exception and this handler shapes
+# the answer.
+@app.exception_handler(WaitlistedError)
+async def waitlisted_handler(request: Request, exc: WaitlistedError):
+    return JSONResponse(
+        status_code=403,
+        content={
+            "detail": exc.detail,
+            "code": "waitlisted",
+            "position": exc.position,
+        },
+    )
+
+
 @app.get("/health", tags=["Ops"])
 def health():
     """Liveness + database readiness for uptime monitors and deploy checks."""
@@ -175,10 +199,3 @@ async def root():
         "status": "healthy",
         "docs": "/docs",
     }
-
-
-@app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-    """Global exception handler for unhandled errors (TalentHive pattern)."""
-    logger.error("Unhandled exception: %s", exc, exc_info=True)
-    return JSONResponse(status_code=500, content={"detail": "Internal server error"})

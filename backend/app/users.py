@@ -39,7 +39,6 @@ from typing import Optional
 import httpx
 import jwt as pyjwt
 from fastapi import Depends, HTTPException, Request, status
-from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -223,11 +222,14 @@ def get_authenticated_user(
 ) -> User:
     """Every business route starts here — the caller's account.
 
-    Bearer token → Supabase claims → mirror row. The mirror row is
-    upserted on first sight: SELECT by id, INSERT when missing (email
-    from the token; hashed_password is a sentinel — Supabase owns the
-    real secret). First creation also runs the side-effects registration
-    used to own: the Profile row and the onboarding drip.
+    Bearer token → Supabase claims → mirror row. A person WITH a mirror
+    row never touches the launch gate: their request answers from the
+    row alone (the RLS-scoped request session sees exactly that row).
+    First sight is the gate's one door: SIGNUP_CAP seats, the
+    signup_waitlist queue behind them, and the mirror-row creation all
+    live in app.services.signup_gate — on the SERVICE session, because
+    counting other people's rows and inserting into users are both
+    things the request session must not (and on Postgres cannot) do.
     """
     auth = request.headers.get("authorization", "")
     if not auth.startswith("Bearer "):
@@ -257,76 +259,42 @@ def get_authenticated_user(
 
     user = db.get(User, user_id)
     if user is None:
-        user = User(
-            id=user_id,
-            email=str(claims.get("email") or f"{user_id}@unknown.invalid"),
-            hashed_password="supabase-auth",  # sentinel: column is NOT NULL
-        )
-        # RACE GUARD (review finding 2026-09-08): a new account's first
-        # /app load fires three concurrent authenticated requests, each
-        # in its own session, all seeing "no mirror row" and all
-        # INSERTing the same id. Savepoint + IntegrityError re-select:
-        # exactly one request wins and runs first-sight; the losers
-        # roll back to the savepoint and adopt the winner's row — no
-        # 500s (which arrive CORS-less and read as opaque network
-        # errors), no duplicate onboarding emails.
+        # First sight: the launch gate. Admitted → the service session
+        # commits the mirror row + Profile and fires the drip, and the
+        # re-fetch below picks the row up (READ COMMITTED on Postgres,
+        # statement-scoped reads on SQLite). Refused → WaitlistedError
+        # (403) or 401 (tombstoned waitlist row / duplicate email)
+        # propagates from the gate.
+        from app.core.database import SessionLocal, release_transaction
+        from app.services import signup_gate
+
+        # The miss above left the request session holding a pooled
+        # connection, and the gate opens a second session on the same pool
+        # (5 + 10): 15 first-sight requests at once each held one and
+        # waited 30 s for another — 500. Nothing uses the request session
+        # again until the re-fetch below: give the connection back first.
+        release_transaction(db)
+
+        svc = SessionLocal()
         try:
-            db.begin_nested()
-            db.add(user)
-            # FLUSH inside the savepoint: also pins INSERT order before
-            # the Profile is added (Profile-before-User violates the FK
-            # on Postgres; SQLite never enforces it).
-            db.flush()
-            _ensure_profile(user, db)
-            db.commit()
-        except IntegrityError:
-            # The race (duplicate PK) — the normal case: adopt the winner.
-            db.rollback()  # rolls back to (and releases) the savepoint
-            user = db.get(User, user_id)
-            if user is None:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid authentication token",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            logger.info(
-                "Mirror race lost for %s — adopting the winner's row", user_id
+            signup_gate.first_signin(
+                svc,
+                user_id,
+                str(claims.get("email") or f"{user_id}@unknown.invalid"),
+                request,
             )
-        except DBAPIError as exc:
-            # BELT (MIG-WO3 review rounds, 2026-09-09): an RLS policy
-            # rejection surfaces as SQLSTATE 42501 → ProgrammingError,
-            # which the IntegrityError catch alone let escape as a
-            # CORS-less 500. GATED ON THE SQLSTATE: IntegrityError is a
-            # DBAPIError subclass, so an ungated catch also swallowed
-            # OperationalError (failover, connection reset) and answered
-            # a transient database hiccup with 401 — which the frontend
-            # interceptor turns into a sign-out. Anything that is not
-            # 42501 propagates as the honest 5xx.
-            if getattr(getattr(exc, "orig", None), "sqlstate", None) != "42501":
-                raise
-            db.rollback()
-            user = db.get(User, user_id)
-            if user is None:
-                logger.info(
-                    "Mirror insert RLS-refused for %s — no adoptable row",
-                    user_id,
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid authentication token",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            logger.info(
-                "Mirror race lost for %s (RLS refusal) — adopting", user_id
+        finally:
+            svc.close()
+        user = db.get(User, user_id)
+        if user is None:
+            # Cannot happen for an admitted person (the gate committed
+            # the row before returning); the honest answer if it ever
+            # does is the same 401 the race-loser-with-no-row gets.
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authentication token",
+                headers={"WWW-Authenticate": "Bearer"},
             )
-        else:
-            # AFTER commit, best-effort: firing the drip pre-commit meant
-            # a race loser still sent the email (the duplicate-email half
-            # of the finding). Post-commit, only the request that actually
-            # created the row gets here; a crash here costs one email,
-            # never a duplicate or a failed request.
-            logger.info("Mirror row created for Supabase user %s", user_id)
-            _fire_onboarding_drip(user, request)
     if not user.is_active:
         # Tombstone (GDPR erasure): the account is dead. Supabase's
         # access tokens stay signature-valid up to ~1h after the
@@ -340,31 +308,28 @@ def get_authenticated_user(
     return user
 
 
-def _ensure_profile(user: User, db: Session) -> None:
-    """The transactional half of first sight: the Profile row every
-    per-user table hangs off. Runs inside the caller's savepoint — a
-    race loser rolls it back with the mirror insert."""
-    from app.models import Profile as ProfileModel
+class WaitingPerson:
+    """A waitlisted caller — a verified Supabase identity with NO users
+    row. Every route refuses them (the waitlisted 403 from the gate);
+    DELETE /api/v1/account/delete is the single exception, and this is
+    what it receives instead of a User."""
 
-    if not db.query(ProfileModel).filter(ProfileModel.user_id == user.id).first():
-        db.add(ProfileModel(user_id=user.id, is_active=1))
+    def __init__(self, uid: uuid.UUID) -> None:
+        self.id = uid
 
 
-def _fire_onboarding_drip(user: User, request: Request) -> None:
-    """The post-commit half: Resend contact + user.created event
-    (language picked by the browser Accept-Language — the same contract
-    the fastapi-users on_after_register hook had). Best-effort by
-    design: never fails the request it rides on."""
+def get_authenticated_user_or_waiting(
+    request: Request, db: Session = Depends(get_db)
+):
+    """account/delete's gate: exactly get_authenticated_user, plus the
+    one exception — a person waiting in the queue may erase themselves
+    (their Supabase identity is real data even without a seat)."""
+    from app.services.signup_gate import WaitlistedError
+
     try:
-        from app.services import onboarding_service
-
-        onboarding_service.notify_signup(
-            str(user.email),
-            first_name=None,
-            accept_language=request.headers.get("accept-language"),
-        )
-    except Exception:  # noqa: BLE001 — never fail a first request over email
-        logger.exception("onboarding: signup notify failed for %s", user.email)
+        return get_authenticated_user(request, db)
+    except WaitlistedError as exc:
+        return WaitingPerson(exc.uid)
 
 
 # current_active_user is imported across the API layer (deps.py); keep
@@ -373,13 +338,15 @@ current_active_user = get_authenticated_user
 
 
 # Optional dependency retained for any future "maybe-authenticated"
-# route; returns None instead of 401.
+# route; returns None instead of 401/403.
 def get_optional_user(
     request: Request, db: Session = Depends(get_db)
 ) -> Optional[User]:
     if not request.headers.get("authorization", "").startswith("Bearer "):
         return None
+    from app.services.signup_gate import WaitlistedError
+
     try:
         return get_authenticated_user(request, db)
-    except HTTPException:
+    except (HTTPException, WaitlistedError):
         return None
