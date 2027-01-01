@@ -28,11 +28,6 @@ from app.core.database import SessionLocal, engine
 from app.main import app
 from app.models import Profile, User
 
-pytestmark = pytest.mark.skipif(
-    engine.dialect.name not in ("sqlite", "postgresql"),
-    reason="the suite runs on SQLite locally and Postgres in CI",
-)
-
 
 @pytest.fixture(scope="module")
 def client():
@@ -219,13 +214,14 @@ def test_ac_1(client, db, monkeypatch, drip):
 def test_ac_2(client, db, monkeypatch, drip, tmp_path):
     """People over the cap wait in signup_waitlist, in order of arrival;
     a free seat belongs to the first in line, whoever asks first."""
-    from alembic import command
+    from pathlib import Path
+
     from alembic.config import Config as AlembicConfig
     from alembic.script import ScriptDirectory
-    from pathlib import Path
-    from sqlalchemy import Integer, create_engine, inspect as sa_inspect
-    from sqlalchemy.dialects.postgresql import UUID as PGUuid
+    from sqlalchemy import Integer, Uuid, create_engine
+    from sqlalchemy import inspect as sa_inspect
 
+    from alembic import command
     from app.models import SignupWaitlist
 
     # --- the migration: one new *_signup_waitlist* file, revising the
@@ -266,6 +262,9 @@ def test_ac_2(client, db, monkeypatch, drip, tmp_path):
         f"person has no account; got columns {sorted(cols.keys())}"
     )
     assert cols["id"].primary_key and isinstance(cols["id"].type, Integer)
+    assert isinstance(cols["supabase_uid"].type, Uuid), (
+        "supabase_uid must be a Uuid column — it keys the future users row"
+    )
     assert not cols["supabase_uid"].nullable and cols["supabase_uid"].unique
     assert not cols["joined_at"].nullable
     assert cols["left_at"].nullable
@@ -559,9 +558,8 @@ def test_ac_5(client, db, monkeypatch):
     """A waiting person can delete their account: identity first (503
     keeps the place on failure), then left_at — after which their
     still-valid token meets 401 everywhere, this route included."""
-    from tests.auth_helpers import stub_supabase_delete
-
     from app.models import SignupWaitlist
+    from tests.auth_helpers import stub_supabase_delete
 
     def _row(uid):
         return (

@@ -33,6 +33,7 @@ from app.core.config import settings
 from app.core.database import init_db
 from app.core.telemetry import init_sentry
 from app.services.scheduler import start_scheduler, stop_scheduler
+from app.services.signup_gate import WaitlistedError
 
 # Configure logging (TalentHive pattern)
 logging.basicConfig(
@@ -155,9 +156,6 @@ async def global_exception_handler(request: Request, exc: Exception):
 # FastAPI's HTTPException cannot render ({detail, code, position}), so
 # the admission gate raises its own exception and this handler shapes
 # the answer.
-from app.services.signup_gate import WaitlistedError  # noqa: E402
-
-
 @app.exception_handler(WaitlistedError)
 async def waitlisted_handler(request: Request, exc: WaitlistedError):
     return JSONResponse(

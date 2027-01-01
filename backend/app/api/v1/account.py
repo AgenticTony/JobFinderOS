@@ -8,7 +8,6 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_authenticated_user
 from app.core.database import SessionLocal, get_db
-from app.users import WaitingPerson, get_authenticated_user_or_waiting
 from app.models import (
     AIUsage,
     Application,
@@ -20,6 +19,7 @@ from app.models import (
 from app.schemas.common import parse_json_list
 from app.services.cv_service import get_active_profile
 from app.services.storage import read_original_cv
+from app.users import WaitingPerson, get_authenticated_user_or_waiting
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
