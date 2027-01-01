@@ -8,7 +8,7 @@ from app.models.feedback import Feedback  # noqa: F401 — registered on Base
 from app.models.job import JobPosting, ManualJobCreator
 from app.models.match import MatchResult
 from app.models.outcome import GmailScanState, OutcomeProposal
-from app.models.pending_file_deletion import PendingFileDeletion  # noqa: F401 — registered on Base
+from app.models.pending_file_deletion import PendingFileDeletion
 from app.models.profile import Profile
 from app.models.scrape_run import ScrapeRun
 from app.models.scrape_watermark import ScrapeWatermark  # noqa: F401

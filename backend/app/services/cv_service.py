@@ -401,7 +401,7 @@ def _remember_failed_cv_deletion(user_id, storage_path: str, cause: Exception) -
                 "failed and erasure must come back for it",
                 storage_path, user_id,
             )
-    except Exception as remember_error:  # noqa: BLE001 — never fail the upload
+    except Exception as remember_error:  # never fail the upload
         logger.warning(
             "Could not remember the replaced CV object %s (user=%s) either "
             "— deletion failed (%s) and the key was not stored (%s); the "

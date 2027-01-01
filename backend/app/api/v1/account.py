@@ -264,8 +264,7 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
     # deleted or the storage service says the object does not exist
     # (delete() -> False), which is why a file that is already missing
     # does not stop the erasure.
-    from app.services.file_deletions import forget_pending_deletion
-    from app.services.file_deletions import pending_deletions
+    from app.services.file_deletions import forget_pending_deletion, pending_deletions
     from app.services.storage import get_storage
 
     deleted_files = 0

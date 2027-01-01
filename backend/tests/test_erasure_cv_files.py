@@ -462,7 +462,7 @@ def test_ac_4(db, monkeypatch, tmp_path):
     def contender():
         try:
             file_deletions.remember_pending_deletion(uid, raced)
-        except Exception as exc:  # noqa: BLE001 — the assertion names it
+        except Exception as exc:  # the assertion names it
             errors.append(exc)
 
     threads = [threading.Thread(target=contender) for _ in range(4)]
@@ -670,7 +670,7 @@ def test_ac_2(client, db, monkeypatch, caplog):
     bucket.broken = True
     caplog.clear()
     with caplog.at_level(logging.CRITICAL):
-        with pytest.raises(RuntimeError, match="surviving storage keys") as raised:
+        with pytest.raises(RuntimeError, match="surviving storage keys"):
             erasure()
     alarms = [
         r for r in caplog.records if "GDPR erasure INCOMPLETE" in r.getMessage()
