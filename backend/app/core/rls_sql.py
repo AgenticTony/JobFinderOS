@@ -56,7 +56,16 @@ ALL_RLS_TABLES = USER_TABLES + ["users"]
 # READ by request sessions (and job_postings INSERTed by manual create),
 # so they carry explicit read/insert policies for authenticated.
 SHARED_READ_TABLES = ["job_postings", "scrape_runs"]
-LOCKED_SERVICE_TABLES = ["scrape_watermarks", "system_locks", "alembic_version"]
+# Launch gate (launch-plan.md §0.3): the waitlist is shared-pool-shaped
+# machinery, not a user table — positions must never be readable through
+# the Data API (the queue's very existence is business-sensitive), and
+# only the admission gate on the service session writes it.
+LOCKED_SERVICE_TABLES = [
+    "scrape_watermarks",
+    "system_locks",
+    "alembic_version",
+    "signup_waitlist",
+]
 
 
 def rls_layer_complete(connection) -> bool:
@@ -152,12 +161,27 @@ def ensure_rls(connection) -> None:
     run("GRANT USAGE ON SCHEMA public TO authenticated")
     run("GRANT SELECT ON ALL TABLES IN SCHEMA public TO authenticated")
     run("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated")
-    if grantable:
+    # Launch gate (launch-plan.md §0.3): `users` is the one identity
+    # table authenticated may NOT write. With INSERT, a signed-in person
+    # creates their own mirror row through Supabase's Data API and the
+    # signup cap counts nothing; with UPDATE, an admitted person flips
+    # their own is_active off, frees a seat for an accomplice and flips
+    # it back. SELECT and DELETE stay granted (an owner reading and
+    # clearing their own row is today's shape), and both grants are
+    # REVOKED outright because production carries them today — a mere
+    # "never grant" would leave every already-deployed database wide
+    # open. This whole section re-asserts on every boot, so the revoke
+    # is idempotent.
+    writable = [t for t in grantable if t != "users"]
+    if writable:
         run(
             "GRANT INSERT, UPDATE, DELETE ON "
-            + ", ".join(grantable)
+            + ", ".join(writable)
             + " TO authenticated"
         )
+    if "users" in existing:
+        run("GRANT DELETE ON users TO authenticated")
+        run("REVOKE INSERT, UPDATE ON users FROM authenticated")
     # The ONE shared-pool write a route makes: manual job create
     # (POST /jobs — rate-limited, validated). INSERT only; every other
     # job_postings mutation is worker/pipeline work on the service

@@ -7,7 +7,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_authenticated_user
-from app.core.database import get_db
+from app.core.database import SessionLocal, get_db
+from app.users import WaitingPerson, get_authenticated_user_or_waiting
 from app.models import (
     AIUsage,
     Application,
@@ -26,7 +27,8 @@ router = APIRouter()
 
 @router.delete("/account/delete", status_code=200)
 async def delete_account(
-    db: Session = Depends(get_db), user: User = Depends(get_authenticated_user)
+    db: Session = Depends(get_db),
+    user: "User | WaitingPerson" = Depends(get_authenticated_user_or_waiting),
 ):
     """Erase the account and every personal row: the Supabase identity,
     profile (+CV file), matches, drafts, applications, then the user row —
@@ -39,6 +41,13 @@ async def delete_account(
     are keyed by user id and become orphaned on Composio's side —
     teardown lands with the Composio send-path work (noted, not silently
     claimed).
+
+    Launch gate (launch-plan.md §0.3): this is the ONE route a person
+    still WAITING for a seat can use. Their erasure is the same order in
+    miniature — identity first (failure 503s with nothing changed, place
+    kept), then the single local fact that exists (the waitlist row:
+    left_at set, never deleted, so nobody behind shifts). After that
+    their still-valid token meets 401 everywhere, this route included.
 
     ORDER (review round 2, 2026-09-08 — the retry path is the design
     constraint): the Supabase identity dies FIRST (email + password hash
@@ -56,7 +65,7 @@ async def delete_account(
     silent one.
     """
     uid = user.id
-    user_email = user.email  # capture before detaching
+    user_email = user.email if isinstance(user, User) else None
 
     from app.services import supabase_admin
 
@@ -68,6 +77,8 @@ async def delete_account(
         )
 
     try:
+        if isinstance(user, WaitingPerson):
+            return _leave_waitlist(uid)
         _erase_local_rows(db, user, uid, user_email)
     except Exception:
         # The identity is gone; the local half did not complete. The
@@ -238,10 +249,24 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
     # is_active=False) turns that window into 401s (get_authenticated_
     # user) and carries no personal data: email is a non-deliverable
     # sentinel, display_name nulled, every FK child already deleted.
-    user.email = f"erased-{uid}@deleted.invalid"
-    user.display_name = None
-    user.is_active = False
-    db.commit()
+    # Launch gate (launch-plan.md §0.3): the tombstone write now runs on
+    # the SERVICE session. `users` carries no INSERT/UPDATE grant for the
+    # authenticated role anymore (rls_sql revokes both — the Data API
+    # round the signup cap), so a request-session UPDATE would die with
+    # permission denied on Postgres; the table owner (SessionLocal)
+    # bypasses RLS and holds the grant. Same statement, same step in the
+    # order, same failure handling — an exception here still leaves the
+    # route's alarm path with a retryable, un-tombstoned row.
+    svc = SessionLocal()
+    try:
+        tombstone = svc.get(User, uid)
+        if tombstone is not None:
+            tombstone.email = f"erased-{uid}@deleted.invalid"
+            tombstone.display_name = None
+            tombstone.is_active = False
+            svc.commit()
+    finally:
+        svc.close()
 
     from app.core.ratelimit import clear_user
     clear_user(uid)
@@ -278,6 +303,48 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
         manual_creators,
         deleted_files,
     )
+
+
+def _leave_waitlist(uid) -> dict:
+    """The waiting person's local half of erasure (launch-plan.md §0.3).
+
+    No personal rows exist yet — no users row, no Profile, no CV — so the
+    only local fact is the waitlist row, and it becomes a TOMBSTONE
+    exactly like the users row does for a seat holder: left_at set, never
+    deleted. Deleting the row would shift everyone behind up a position
+    and then hand the uid a fresh place on its next request; the tombstone
+    instead makes that request 401 (app.services.signup_gate checks it
+    before the cap) and leaves the queue's ordering intact — the people
+    behind still move up one because position counts only rows ahead with
+    left_at NULL.
+
+    Runs on the SERVICE session: signup_waitlist is a locked service
+    table (no grant, no policy), so no request session can write it.
+    Idempotent — a row with left_at already set is left as-is.
+    """
+    from app.core.timeutil import utc_now
+    from app.models import SignupWaitlist
+
+    svc = SessionLocal()
+    try:
+        row = (
+            svc.query(SignupWaitlist)
+            .filter(
+                SignupWaitlist.supabase_uid == uid,
+                SignupWaitlist.left_at.is_(None),
+            )
+            .one_or_none()
+        )
+        if row is not None:
+            row.left_at = utc_now()
+            svc.commit()
+    finally:
+        svc.close()
+    return {
+        "status": "erased",
+        "detail": "Your waiting-list entry and all personal data have been "
+        "deleted.",
+    }
 
 
 @router.get("/account/export")
