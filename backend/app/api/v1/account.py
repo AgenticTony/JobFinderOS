@@ -84,10 +84,13 @@ async def delete_account(
         if isinstance(user, WaitingPerson):
             upgraded = _leave_waitlist(db, uid)
             if upgraded is None:
+                # True of what happened: the person LEFT the queue (the
+                # row stays as a tombstone with left_at set, so nobody
+                # re-queues) — their login and personal data are deleted.
                 return {
                     "status": "erased",
-                    "detail": "Your waiting-list entry and all personal data "
-                    "have been deleted.",
+                    "detail": "You have left the waiting list. Your login and "
+                    "all personal data have been deleted.",
                 }
             # Admitted mid-erasure (the self-race): they HAVE an account
             # now, and the identity above is already gone — erase it like

@@ -17,8 +17,11 @@ One contract test per acceptance item, node ids exactly
         erasure's identity-delete window is erased too.
 """
 
+import logging
 import threading
+import time
 import uuid
+from collections import Counter
 
 import httpx
 import pytest
@@ -138,6 +141,84 @@ def _unique_email(tag: str) -> str:
     return f"{tag}-{uuid.uuid4().hex[:8]}@test.example"
 
 
+# What the app page asks for the moment it opens (src/app/app/page.tsx):
+# one person landing is three signed-in requests at once.
+_APP_PAGE_PATHS = (
+    "/api/v1/profile/me",
+    "/api/v1/profile/status",
+    "/api/v1/pipeline/status",
+)
+_DELETE_PATH = "/api/v1/account/delete"
+
+# A burst still running this long is not slow, it is stalled: the fault
+# the burst tests pin is the pool's 30 s checkout timeout (QueuePool
+# gives 5 + 10 connections), and the limit sits under it.
+_BURST_LIMIT_SECONDS = 20
+
+
+def _release(client, calls, limit=_BURST_LIMIT_SECONDS):
+    """Start every call at the same moment, each on its own thread, and
+    return one (status, body, seconds) per call, in the order given. A
+    call the app raised on comes back as ("EXC", repr of the exception):
+    the module client re-raises server errors instead of answering 500.
+
+    Bounded — a call still running at `limit` fails the test, and the
+    stragglers are then waited out (they end at the pool timeout), so a
+    stalled burst does not leak into the next test."""
+    out = [None] * len(calls)
+    gate = threading.Barrier(len(calls))
+
+    def go(i, method, path, headers):
+        gate.wait(10)
+        began = time.monotonic()
+        try:
+            resp = getattr(client, method)(path, headers=headers)
+            answer = (resp.status_code, resp.json())
+        except Exception as exc:  # noqa: BLE001 — the caller asserts on it
+            answer = ("EXC", repr(exc))
+        out[i] = (*answer, round(time.monotonic() - began, 1))
+
+    threads = [
+        threading.Thread(target=go, args=(i, *call)) for i, call in enumerate(calls)
+    ]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + limit
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    stalled = [
+        f"{method} {path}"
+        for (method, path, _), answer in zip(calls, out)
+        if answer is None
+    ]
+    for t in threads:
+        t.join(45)
+    assert not stalled, (
+        f"{len(stalled)} of {len(calls)} calls were still running after "
+        f"{limit} s — stalled, not slow ({stalled[:3]}); the calls that "
+        f"did answer: {_tally([a for a in out if a])}"
+    )
+    return out
+
+
+def _tally(out) -> str:
+    """What a burst answered: codes with counts, the slowest call, and the
+    first exceptions — the assertion message of the burst tests."""
+    codes = Counter(str(code) for code, _, _ in out)
+    raised = [body for code, body, _ in out if code == "EXC"][:2]
+    slowest = max((seconds for _, _, seconds in out), default=0)
+    return f"{dict(codes)}, slowest {slowest} s, raised {raised}"
+
+
+def _first_wave(people):
+    """Three requests per person, all at once — the app page's first wave."""
+    return [
+        ("get", path, _bearer(*person))
+        for person in people
+        for path in _APP_PAGE_PATHS
+    ]
+
+
 def test_ac_1(client, db, monkeypatch, drip):
     """A new setting SIGNUP_CAP limits how many people hold a seat,
     enforced where the account row is first created."""
@@ -213,6 +294,32 @@ def test_ac_1(client, db, monkeypatch, drip):
     assert r.status_code == 401
 
 
+def test_ac_1_signup_failure_log_holds_no_address(client, db, monkeypatch, caplog):
+    """The onboarding email is best-effort: when it fails the person is
+    still admitted, and the failure is logged — by user id, never by the
+    email address (the log is not a place to keep one)."""
+    from app.services import onboarding_service
+
+    def mail_provider_down(*args, **kwargs):
+        raise RuntimeError("mail provider down")
+
+    monkeypatch.setattr(onboarding_service, "notify_signup", mail_provider_down)
+    uid, email = uuid.uuid4(), _unique_email("unlogged")
+
+    with caplog.at_level(logging.INFO):
+        r = _hit(client, uid, email)
+    assert r.status_code == 200, r.text
+    assert db.get(User, uid) is not None, "a failed email must not cost the seat"
+
+    logged = [rec.getMessage() for rec in caplog.records]
+    failures = [m for m in logged if "signup notify failed" in m]
+    assert len(failures) == 1, f"the failed email is logged exactly once: {logged}"
+    assert str(uid) in failures[0], "the failure names the user, by id"
+    assert not any(email in m for m in logged), (
+        f"the person's email address is in the log: {logged}"
+    )
+
+
 def test_ac_2(client, db, monkeypatch, drip, tmp_path):
     """People over the cap wait in signup_waitlist, in order of arrival;
     a free seat belongs to the first in line, whoever asks first."""
@@ -226,8 +333,9 @@ def test_ac_2(client, db, monkeypatch, drip, tmp_path):
     from alembic import command
     from app.models import SignupWaitlist
 
-    # --- the migration: one new *_signup_waitlist* file, revising the
-    # single previous head, and its downgrade removes the table ---
+    # --- the migration: one new *_signup_waitlist* file, on the head's
+    # lineage, revising a real revision of the chain, and its downgrade
+    # removes the table ---
     backend_dir = Path(__file__).resolve().parent.parent
     versions = backend_dir / "alembic" / "versions"
     files = sorted(p.name for p in versions.glob("*_signup_waitlist*.py"))
@@ -237,13 +345,26 @@ def test_ac_2(client, db, monkeypatch, drip, tmp_path):
     )
     heads = script.get_heads()
     assert len(heads) == 1, f"the alembic graph forked: {heads}"
-    head = script.get_revision(heads[0])
-    assert head.path and "_signup_waitlist" in Path(head.path).name, (
-        "the waitlist migration must be the head of the chain"
+    # Found by FILE NAME among the HEAD's ancestors — not "it is the
+    # head": the next migration anyone stacks on top must not turn this
+    # red (test_reg3_manual_job_creator.test_ac_1: the trap).
+    lineage = list(script.iterate_revisions(heads[0], "base"))
+    waitlist = [rev for rev in lineage if "_signup_waitlist" in Path(rev.path).name]
+    assert len(waitlist) == 1, (
+        f"expected exactly one migration file named *_signup_waitlist* on the "
+        f"head's lineage, found {[Path(rev.path).name for rev in waitlist]}"
     )
+    waitlist = waitlist[0]
     # 'revises the current single head': the parent is a real revision
     # of the pre-existing chain (not a merge, not a fork).
-    assert script.get_revision(head.down_revision) is not None
+    assert script.get_revision(waitlist.down_revision) is not None
+    # Downgrade to ITS OWN down_revision, never a relative '-1': with a
+    # later migration stacked on top, '-1' pops that one instead and
+    # leaves the table here.
+    target = waitlist.down_revision
+    assert isinstance(target, str) and target, (
+        "the waitlist migration has no down_revision to downgrade to"
+    )
 
     url = f"sqlite:///{tmp_path / 'gate_migration.db'}"
     cfg = AlembicConfig(str(backend_dir / "alembic.ini"))
@@ -252,10 +373,13 @@ def test_ac_2(client, db, monkeypatch, drip, tmp_path):
     scratch = create_engine(url)
     try:
         assert "signup_waitlist" in sa_inspect(scratch).get_table_names()
-        command.downgrade(cfg, "-1")
-        assert "signup_waitlist" not in sa_inspect(scratch).get_table_names()
+        command.downgrade(cfg, target)
+        assert "signup_waitlist" not in sa_inspect(scratch).get_table_names(), (
+            "the downgrade to its own down_revision left signup_waitlist behind"
+        )
     finally:
         scratch.dispose()
+    assert len(script.get_heads()) == 1, "still exactly one head after all of that"
 
     # --- the table shape: arrival order, uid-only, no email or name ---
     cols = SignupWaitlist.__table__.c
@@ -452,6 +576,201 @@ def test_ac_3(client, db, monkeypatch, drip):
     )
 
 
+def _landing(n: int):
+    """n people who have never been seen, each about to open the app page."""
+    return [(uuid.uuid4(), _unique_email("landing")) for _ in range(n)]
+
+
+def _places_per_person(out, people):
+    """The place each person's three answers report — they must agree."""
+    places = []
+    for n in range(len(people)):
+        answers = {body["position"] for _, body, _ in out[n * 3 : n * 3 + 3]}
+        assert len(answers) == 1, (
+            f"person {n + 1}'s three answers disagree: {sorted(answers)}"
+        )
+        places.append(answers.pop())
+    return places
+
+
+def test_ac_3_burst_full_cap(client, db, monkeypatch):
+    """No request answers 500 because others arrive at the same time.
+
+    24 people open the app page at once on a full beta: 72 first-sight
+    requests. Every one is the waitlisted 403, each person's three
+    answers agree, and the 24 places are 1..24 with none repeated.
+
+    (At 2cdb7c4 on Postgres: the request session kept its pooled
+    connection after its lookup missed, and the gate opened a second
+    session on the same pool — from 15 requests at once each held one
+    connection and waited 30 s for another: 500.)"""
+    _set_cap(monkeypatch, _seats(db))  # full
+
+    people = _landing(24)
+    out = _release(client, _first_wave(people))
+    assert all(code == 403 for code, _, _ in out), (
+        f"a landing on a full beta answered something other than 403: {_tally(out)}"
+    )
+    assert sorted(_places_per_person(out, people)) == list(range(1, 25)), (
+        "24 people must hold places 1..24 with none repeated"
+    )
+    assert [uid for uid, _ in people if db.get(User, uid)] == [], (
+        "a person who was refused got a users row"
+    )
+    assert _waiting(db) == 24, "everyone landed in the queue exactly once"
+
+
+def test_ac_3_burst_three_seats_free(client, db, monkeypatch, drip):
+    """Same landing with three seats free: exactly three people are
+    admitted (each with a Profile row and ONE onboarding email), the
+    other 21 hold places 1..21, and nobody is answered 500."""
+    cap = _seats(db) + 3
+    _set_cap(monkeypatch, cap)
+
+    people = _landing(24)
+    out = _release(client, _first_wave(people))
+    assert {code for code, _, _ in out} <= {200, 403}, (
+        f"the burst answered outside 200/403: {_tally(out)}"
+    )
+
+    admitted = [n for n in range(len(people)) if out[n * 3][0] == 200]
+    assert len(admitted) == 3, (
+        f"{len(admitted)} of 24 admitted with three seats free — the cap "
+        f"does not hold under simultaneity: {_tally(out)}"
+    )
+    refused = [n for n in range(len(people)) if n not in admitted]
+    for n in admitted:
+        assert [out[n * 3 + k][0] for k in range(3)] == [200, 200, 200], (
+            f"an admitted person's three answers disagree: {out[n * 3 : n * 3 + 3]}"
+        )
+    places = [out[n * 3][1]["position"] for n in refused]
+    assert sorted(places) == list(range(1, 22)), (
+        f"the 21 refused must hold places 1..21 with none repeated, got {sorted(places)}"
+    )
+
+    assert _seats(db) == cap, "exactly the three free seats are taken"
+    uids = [people[n][0] for n in admitted]
+    assert (
+        db.query(Profile).filter(Profile.user_id.in_(uids)).count() == 3
+    ), "admission runs the first-sign-in side effects once per person"
+    assert len(drip) == 6, (
+        f"exactly three onboarding emails (contact + event each), got "
+        f"{len(drip)} Resend calls"
+    )
+
+
+def _erasure(person) -> tuple:
+    """A DELETE of this person's own account — the real route, real token."""
+    return ("delete", _DELETE_PATH, _bearer(*person))
+
+
+def test_ac_3_burst_mixed(client, db, monkeypatch, drip):
+    """One burst of everything the gate handles at once: four people
+    already waiting, eight newcomers, three seat holders, a waiting
+    person's erasure and a seat holder's — which opens a seat in the
+    middle of the burst.
+
+    The three goals, on real threads: the cap holds (the seat that
+    opened goes to the first in line or nobody), no request answers 500,
+    and two erasures answered 200 leave nothing live behind."""
+    cap = _seats(db) + 3
+    _set_cap(monkeypatch, cap)
+    staying = _landing(2)
+    leaving_holder = (uuid.uuid4(), _unique_email("holder-leaving"))
+    for person in (*staying, leaving_holder):
+        assert _hit(client, *person).status_code == 200, "three seat holders"
+    # Full again: five people join the queue, the first of them first in line.
+    first = (uuid.uuid4(), _unique_email("first-in-line"))
+    behind = _landing(4)
+    for n, person in enumerate((first, *behind), start=1):
+        r = _hit(client, *person)
+        assert r.status_code == 403 and r.json()["position"] == n
+    newcomers = _landing(8)
+    leaver = (uuid.uuid4(), _unique_email("leaver"))
+    drip_before = len(drip)  # the three holders above each sent one
+
+    out = _release(
+        client,
+        _first_wave((first, *behind))
+        + _first_wave(newcomers)
+        + _first_wave((*staying, leaving_holder))
+        + [_erasure(leaver), _erasure(leaving_holder)],
+    )
+    assert {code for code, _, _ in out} <= {200, 401, 403, 404}, (
+        f"the burst answered outside 200/401/403/404: {_tally(out)}"
+    )
+    queue_out = out[:15]
+    newcomer_out = out[15:39]
+    holder_out = out[39:48]
+    erase_out = out[48:]
+
+    # The two holders who stay are served, whatever else is in flight.
+    assert all(code == 200 for code, _, _ in holder_out[:6]), _tally(holder_out)
+    # The holder being erased may meet their own erasure mid-flight:
+    # 401 (tombstoned) or 404 (the Profile went between auth and handler).
+    assert all(code in (200, 401, 404) for code, _, _ in holder_out[6:]), _tally(
+        holder_out
+    )
+    assert all(code == 200 and body["status"] == "erased" for code, body, _ in erase_out), (
+        _tally(erase_out)
+    )
+    # The seat that opened is the first in line's, or nobody's. Each of
+    # their answers is true at its own moment: 200, or 403 at place 1
+    # from before the seat opened.
+    for code, body, _ in queue_out[:3]:
+        assert code == 200 or (code == 403 and body["position"] == 1), queue_out[:3]
+    admitted = 1 if any(code == 200 for code, _, _ in queue_out[:3]) else 0
+    assert all(code == 403 for code, _, _ in queue_out[3:] + newcomer_out), (
+        f"someone other than the first in line was admitted: {_tally(out)}"
+    )
+    assert len(drip) - drip_before == 2 * admitted, (
+        f"{len(drip) - drip_before} Resend calls for {admitted} admission(s) in the burst"
+    )
+    assert _seats(db) == cap - 1 + admitted, "the cap holds"
+    assert _waiting(db) == 13 - admitted, "the people still waiting"
+
+    # Afterwards: the two erasures are true, the seat is still the first
+    # in line's, and the queue is 1..n with nobody skipped.
+    assert _hit(client, *leaver).status_code == 401
+    assert _hit(client, *leaving_holder).status_code == 401
+    assert db.get(User, leaver[0]) is None, "an erased waiting person has a users row"
+    assert not db.get(User, leaving_holder[0]).is_active, "an erased holder is live"
+    assert _hit(client, *first).status_code == 200, "the seat goes to the first in line"
+    places = []
+    for person in (*behind, *newcomers):
+        r = _hit(client, *person)
+        assert r.status_code == 403, f"{r.status_code} {r.text[:120]}"
+        places.append(r.json()["position"])
+    assert sorted(places) == list(range(1, 13)), (
+        f"twelve people still waiting must hold places 1..12, got {sorted(places)}"
+    )
+
+
+def test_ac_3_burst_uncapped(client, db, monkeypatch, drip):
+    """With no cap (SIGNUP_CAP unset in development and tests) first sight
+    is what it was before the gate. The request now gives its connection
+    back before the gate's session opens there too, so 20 people landing
+    at once — 60 first-sight requests, each person's three racing to
+    create one row — still answer 200, with one account and one
+    onboarding email each."""
+    _set_cap(monkeypatch, None)
+
+    people = _landing(20)
+    out = _release(client, _first_wave(people))
+    assert all(code == 200 for code, _, _ in out), _tally(out)
+    uids = [uid for uid, _ in people]
+    assert [uid for uid in uids if db.get(User, uid) is None] == [], (
+        "everyone landed an account"
+    )
+    assert db.query(Profile).filter(Profile.user_id.in_(uids)).count() == 20, (
+        "exactly one Profile per person — the mirror race has one winner"
+    )
+    assert len(drip) == 40, (
+        f"exactly twenty onboarding emails (contact + event each), got "
+        f"{len(drip)} Resend calls"
+    )
+
+
 def test_ac_4(client, db):
     """The database itself gives no way round the cap: the waitlist is a
     locked service table, and the authenticated role can no longer write
@@ -612,6 +931,15 @@ def test_ac_5(client, db, monkeypatch):
     r = client.delete("/api/v1/account/delete", headers=_bearer(*w1))
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "erased"
+    # The reply is true: the person has LEFT the queue (the row stays as
+    # a tombstone, asserted below — it is not deleted) and their login
+    # and personal data are.
+    detail = r.json()["detail"].lower()
+    assert "left the waiting list" in detail and "login" in detail, r.text
+    assert "entry" not in detail, (
+        f"the reply claims the waiting-list entry was deleted; it stays "
+        f"(left_at set): {r.text}"
+    )
     assert _row(w1[0]).left_at is not None
     r = _hit(client, *w2)
     assert r.status_code == 403 and r.json()["position"] == 1
@@ -651,6 +979,212 @@ def test_ac_5(client, db, monkeypatch):
     assert holder.email.startswith("erased-") and holder.display_name is None
     r = _hit(client, holder_uid, holder_email)
     assert r.status_code == 401
+
+
+def test_ac_5_deletion_between_first_read_and_lock(client, db, monkeypatch):
+    """The erasure's local half commits AFTER the person's other request
+    has read the queue (no tombstone yet) and BEFORE it takes the
+    admission lock, and a seat opens. That request must see the tombstone
+    on its second read — the one under the lock — answer 401, and create
+    no users row.
+
+    (At 2cdb7c4 the second read returned the object the first one had
+    loaded, left_at still empty: the request took the open seat, and a
+    person whose DELETE had just answered 200 'erased' had a live account
+    carrying their real email address.)
+
+    One seam, nothing stand-in: the person's request is held just before
+    the lock. The erasures are the real route, on the real lock."""
+    from app.services import signup_gate
+
+    # One seat over the count: it goes to the next person in, and the
+    # beta is full again — this person joins the queue, first in line.
+    cap = _seats(db) + 1
+    _set_cap(monkeypatch, cap)
+    holder = (uuid.uuid4(), _unique_email("holder-leaving"))
+    assert _hit(client, *holder).status_code == 200, "the seat-holder is admitted"
+    person = (uuid.uuid4(), _unique_email("left-mid-request"))
+    r = _hit(client, *person)
+    assert r.status_code == 403 and r.json()["position"] == 1
+
+    real_lock = signup_gate.take_admission_lock
+    at_the_lock, resume, spent = threading.Event(), threading.Event(), []
+
+    def hold_before_the_lock(svc):
+        if not spent:  # this person's request, once; everything else passes
+            spent.append(1)
+            at_the_lock.set()
+            resume.wait(_BURST_LIMIT_SECONDS)
+        return real_lock(svc)
+
+    monkeypatch.setattr(signup_gate, "take_admission_lock", hold_before_the_lock)
+    got = []
+
+    def ask():
+        try:
+            resp = _hit(client, *person)
+            got.append((resp.status_code, resp.json()))
+        except Exception as exc:  # noqa: BLE001 — reported by the asserts below
+            got.append(("EXC", repr(exc)))
+
+    other_tab = threading.Thread(target=ask)
+    other_tab.start()
+    try:
+        assert at_the_lock.wait(_BURST_LIMIT_SECONDS), (
+            "the request never reached the lock"
+        )
+        # The real erasure, to completion: its own lock call passes through.
+        r = client.delete("/api/v1/account/delete", headers=_bearer(*person))
+        assert r.status_code == 200 and r.json()["status"] == "erased", r.text
+        # Then an account is deleted, and with the cap already one seat
+        # over the count a seat is open — for the first in line.
+        r = client.delete("/api/v1/account/delete", headers=_bearer(*holder))
+        assert r.status_code == 200 and r.json()["status"] == "erased", r.text
+        assert _seats(db) == cap - 1
+    finally:
+        resume.set()
+        other_tab.join(_BURST_LIMIT_SECONDS + 5)
+    assert len(got) == 1, "the held request never finished"
+
+    assert got[0][0] == 401, (
+        f"the request answered {got[0]} after the person's erasure — a "
+        "second read that returns an already loaded row misses the tombstone"
+    )
+    assert db.get(User, person[0]) is None, (
+        "a person who was told 'erased' has a users row"
+    )
+    from app.models import SignupWaitlist
+
+    rows = db.query(SignupWaitlist).filter(SignupWaitlist.supabase_uid == person[0]).all()
+    assert len(rows) == 1 and rows[0].left_at is not None, (
+        "the tombstoned row stays, and no new place in line appears"
+    )
+
+
+def _assert_erased(db, uid: uuid.UUID) -> None:
+    """What an 'erased' answer must leave behind: no live account, no
+    Profile row, no place in line (a waitlist row, if any, is a tombstone)."""
+    from app.models import SignupWaitlist
+
+    row = db.get(User, uid)
+    assert row is None or (not row.is_active and row.email.startswith("erased-")), (
+        f"a live users row survives an erasure: {row and (row.email, row.is_active)}"
+    )
+    assert db.query(Profile).filter(Profile.user_id == uid).count() == 0, (
+        "a Profile row survives an erasure"
+    )
+    assert (
+        db.query(SignupWaitlist)
+        .filter(SignupWaitlist.supabase_uid == uid, SignupWaitlist.left_at.is_(None))
+        .count()
+        == 0
+    ), "a place in line survives an erasure"
+
+
+def test_ac_5_burst_sixteen_erasures_at_once(client, db, monkeypatch):
+    """Sixteen waiting people delete their accounts at the same moment:
+    every DELETE answers 200 'erased' and nothing else. (At 2cdb7c4 on
+    Postgres six of sixteen answered 500 after 30 s: the request session
+    held its connection while the erasure's own service session waited
+    for one.) Their tokens then meet 401, and nobody has a users row or
+    a place in line."""
+    _set_cap(monkeypatch, _seats(db))  # full
+    people = _landing(16)
+    asks = [("get", _APP_PAGE_PATHS[0], _bearer(*person)) for person in people]
+    out = _release(client, asks)
+    assert all(code == 403 for code, _, _ in out), _tally(out)
+
+    out = _release(client, [_erasure(person) for person in people])
+    assert all(code == 200 and body["status"] == "erased" for code, body, _ in out), (
+        _tally(out)
+    )
+    out = _release(client, asks)
+    assert all(code == 401 for code, _, _ in out), _tally(out)
+    assert _waiting(db) == 0, "everyone left: nobody is in line"
+    for uid, _ in people:
+        _assert_erased(db, uid)
+
+
+def test_ac_5_burst_erasure_and_admission_at_once(client, db, monkeypatch):
+    """Deletion before, during and after the person's own admission — on
+    real threads, no seam. Six rounds: the first in line gets a seat and
+    at the same moment sends three requests and three erasures of their
+    own account; then sixteen people do it together. Whichever order
+    each person's requests land in, 'erased' is true afterwards.
+
+    A request of a person whose account is being erased at that instant
+    may answer 404: the auth passed, and the Profile was gone by the
+    time the handler read it."""
+    path = _APP_PAGE_PATHS[0]
+    for _ in range(6):
+        full = _seats(db)
+        _set_cap(monkeypatch, full)  # full: this person joins the queue
+        person = _landing(1)[0]
+        r = _hit(client, *person)
+        assert r.status_code == 403 and r.json()["position"] == 1
+        _set_cap(monkeypatch, full + 1)  # a seat is open for them
+
+        out = _release(client, [("get", path, _bearer(*person))] * 3 + [_erasure(person)] * 3)
+        assert all(code in (200, 401, 404) for code, _, _ in out[:3]), _tally(out)
+        assert all(code in (200, 401) for code, _, _ in out[3:]), _tally(out)
+        assert _hit(client, *person).status_code == 401, "erased: 401 from here on"
+        _assert_erased(db, person[0])
+
+    _set_cap(monkeypatch, _seats(db))  # full
+    crowd = _landing(16)
+    out = _release(client, [("get", path, _bearer(*person)) for person in crowd])
+    assert all(code == 403 for code, _, _ in out), _tally(out)
+    _set_cap(monkeypatch, _seats(db) + 16)  # a seat for everyone
+    calls = []
+    for person in crowd:
+        calls += [("get", path, _bearer(*person))] * 2 + [_erasure(person)]
+    out = _release(client, calls)
+    assert {code for code, _, _ in out} <= {200, 401, 404}, _tally(out)
+    assert all(code in (200, 401) for code, _, _ in out[2::3]), _tally(out)
+    out = _release(client, [("get", path, _bearer(*person)) for person in crowd])
+    assert all(code == 401 for code, _, _ in out), _tally(out)
+    for uid, _ in crowd:
+        _assert_erased(db, uid)
+
+
+def test_ac_5_burst_erasure_retried_after_503(client, db, monkeypatch):
+    """An erasure whose identity delete failed (503, place kept) and is
+    retried while more of the same person's are in flight: exactly the
+    two failed identity deletes answer 503 with nothing changed, the
+    place goes exactly once, the person behind moves up one, and the
+    token then meets 401."""
+    from app.models import SignupWaitlist
+    from app.services import supabase_admin
+
+    _set_cap(monkeypatch, _seats(db))  # full
+    person, behind = _landing(2)
+    r = _hit(client, *person)
+    assert r.status_code == 403 and r.json()["position"] == 1
+    r = _hit(client, *behind)
+    assert r.status_code == 403 and r.json()["position"] == 2
+
+    calls = []
+    guard = threading.Lock()
+
+    def identity_service_flaky(uid: str) -> bool:
+        with guard:
+            calls.append(uid)
+            return len(calls) > 2  # the first two identity erasures fail
+
+    monkeypatch.setattr(supabase_admin, "delete_user", identity_service_flaky)
+    out = _release(client, [_erasure(person)] * 5)
+    codes = sorted(code for code, _, _ in out)
+    assert set(codes) <= {200, 401, 503} and codes.count(503) == 2, _tally(out)
+    assert codes.count(200) >= 1, f"no erasure succeeded: {_tally(out)}"
+
+    assert _hit(client, *person).status_code == 401, "erased: 401 from here on"
+    r = _hit(client, *behind)
+    assert r.status_code == 403 and r.json()["position"] == 1, (
+        f"the person behind moves up exactly one: {r.status_code}"
+    )
+    _assert_erased(db, person[0])
+    rows = db.query(SignupWaitlist).filter(SignupWaitlist.supabase_uid == person[0]).all()
+    assert len(rows) == 1 and rows[0].left_at is not None, "left once, as a tombstone"
 
 
 def test_ac_5_race_admission_during_erasure(client, db, monkeypatch):

@@ -205,9 +205,16 @@ def first_signin(svc: Session, user_id: uuid.UUID, email: str, request) -> User:
 
 
 def _waitlist_row(svc: Session, user_id: uuid.UUID) -> SignupWaitlist | None:
+    """The person's queue row as the database has it NOW.
+
+    Read twice per admission — before the lock and under it — on one
+    session, and a plain query returns the object the first read loaded:
+    left_at still looked empty after an erasure committed in between.
+    populate_existing refreshes it from the row."""
     return (
         svc.query(SignupWaitlist)
         .filter(SignupWaitlist.supabase_uid == user_id)
+        .populate_existing()
         .first()
     )
 
@@ -310,6 +317,10 @@ def _ensure_profile(user: User, svc: Session) -> None:
 def _fire_onboarding_drip(user: User, request) -> None:
     """Resend contact + user.created event, best-effort by design: never
     fails the request it rides on."""
+    # Read before the try: the failure handler must not touch the session
+    # again. It names the user by id — an email address is personal data,
+    # not a log value.
+    user_id = user.id
     try:
         from app.services import onboarding_service
 
@@ -319,4 +330,4 @@ def _fire_onboarding_drip(user: User, request) -> None:
             accept_language=request.headers.get("accept-language"),
         )
     except Exception:  # noqa: BLE001 — never fail a first request over email
-        logger.exception("onboarding: signup notify failed for %s", user.email)
+        logger.exception("onboarding: signup notify failed for user %s", user_id)

@@ -265,8 +265,15 @@ def get_authenticated_user(
         # statement-scoped reads on SQLite). Refused → WaitlistedError
         # (403) or 401 (tombstoned waitlist row / duplicate email)
         # propagates from the gate.
-        from app.core.database import SessionLocal
+        from app.core.database import SessionLocal, release_transaction
         from app.services import signup_gate
+
+        # The miss above left the request session holding a pooled
+        # connection, and the gate opens a second session on the same pool
+        # (5 + 10): 15 first-sight requests at once each held one and
+        # waited 30 s for another — 500. Nothing uses the request session
+        # again until the re-fetch below: give the connection back first.
+        release_transaction(db)
 
         svc = SessionLocal()
         try:
