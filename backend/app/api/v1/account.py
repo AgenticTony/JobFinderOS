@@ -25,8 +25,14 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+# A PLAIN def, and it must stay one: FastAPI runs it on a worker thread.
+# As an async def it awaited nothing, so the Supabase call and the DB
+# work ran on the event loop: every other request stood still for their
+# duration, and once their auth had drained the pool (5 + 10) this
+# route's own service session waited 30 s for a connection on the
+# blocked loop — 500 after the identity was already deleted.
 @router.delete("/account/delete", status_code=200)
-async def delete_account(
+def delete_account(
     db: Session = Depends(get_db),
     user: "User | WaitingPerson" = Depends(get_authenticated_user_or_waiting),
 ):

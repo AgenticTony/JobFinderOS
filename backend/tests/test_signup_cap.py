@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from collections import Counter
+from pathlib import Path
 
 import httpx
 import pytest
@@ -1185,6 +1186,125 @@ def test_ac_5_burst_erasure_retried_after_503(client, db, monkeypatch):
     _assert_erased(db, person[0])
     rows = db.query(SignupWaitlist).filter(SignupWaitlist.supabase_uid == person[0]).all()
     assert len(rows) == 1 and rows[0].left_at is not None, "left once, as a tombstone"
+
+
+def test_ac_5_erasure_does_not_stop_the_api(client, db, monkeypatch):
+    """An erasure must not stop the API. The identity delete is a real
+    network call. The route used to run on the event loop without
+    awaiting anything, so while that call ran every other request stood
+    still; the seat holders' auth kept their pooled connections (the
+    pool is 5 + 10), and the erasure's own second session then waited
+    30 s for one on the blocked loop: 500 after the identity was already
+    deleted, and the person's place in line left behind as a ghost
+    (review round 2).
+
+    Twelve seat holders open the app page (36 requests) at the same
+    moment as a waiting person's erasure: every answer is 200, within
+    the time limit, and the queue row has left_at set.
+
+    The identity delete here takes half a second and, like a slow real
+    one, long enough for the pool to fill behind it (up to one second
+    more) — so the test is the condition itself, not a race it hopes
+    to win. The burst tests at 2cdb7c4 + 97f6dff passed by timing: with
+    an instant stub the loop was never blocked long enough."""
+    from app.models import SignupWaitlist
+    from app.services import supabase_admin
+
+    _set_cap(monkeypatch, _seats(db) + 12)
+    holders = _landing(12)
+    for person in holders:
+        assert _hit(client, *person).status_code == 200, "twelve seat holders"
+    _set_cap(monkeypatch, _seats(db))  # full
+    waiting = _landing(1)[0]
+    r = _hit(client, *waiting)
+    assert r.status_code == 403 and r.json()["position"] == 1
+
+    # The app's engine takes QueuePool's defaults — 5 + 10 connections,
+    # a 30 s checkout timeout (app/core/database.py passes no pool
+    # arguments); the public accessors guard the constant.
+    assert engine.pool.size() == 5 and engine.pool.timeout() == 30
+    pool_full = 5 + 10
+
+    def identity_delete_while_the_pool_fills(uid: str) -> bool:
+        time.sleep(0.5)
+        deadline = time.monotonic() + 1
+        while engine.pool.checkedout() < pool_full and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return True
+
+    monkeypatch.setattr(supabase_admin, "delete_user", identity_delete_while_the_pool_fills)
+    calls = [call for person in holders for call in _first_wave([person])]
+    out = _release(client, [_erasure(waiting)] + calls)
+    assert all(code == 200 for code, _, _ in out), _tally(out)
+    assert out[0][1]["status"] == "erased", out[0]
+
+    row = (
+        db.query(SignupWaitlist)
+        .filter(SignupWaitlist.supabase_uid == waiting[0])
+        .one()
+    )
+    assert row.left_at is not None, "the erasure completed: the person has left the queue"
+    assert db.get(User, waiting[0]) is None, "no users row for the erased person"
+    assert _hit(client, *waiting).status_code == 401, "erased: 401 from here on"
+
+
+def test_ac_5_two_erasures_of_one_person_in_parallel(client, db, monkeypatch, caplog):
+    """On a worker thread two erasures of the same person can truly run
+    at once; on the event loop they ran one after the other. Three
+    erasures of a seat holder who has a CV, three of a waiting person,
+    and the holder's own page load, all at the same moment, the identity
+    delete taking a quarter of a second: every erasure answers 200, the
+    CV row and its file are gone, nobody is left live or in line, and
+    the route raises no INCOMPLETE alarm."""
+    from app.models import SignupWaitlist
+    from app.services import supabase_admin
+    from app.services.file_service import FileService
+
+    monkeypatch.setattr(FileService, "validate_pdf", staticmethod(lambda content: None))
+    monkeypatch.setattr(
+        FileService,
+        "extract_text_from_pdf",
+        staticmethod(lambda content: content[len(b"%PDF-1.4 "):].decode()),
+    )
+    _set_cap(monkeypatch, None)
+    holder = _landing(1)[0]
+    assert _hit(client, *holder).status_code == 200
+    cv = b"%PDF-1.4 A CV on file for the person who erases their account."
+    r = client.post(
+        "/api/v1/profile/upload",
+        headers=_bearer(*holder),
+        files={"file": ("cv.pdf", cv, "application/pdf")},
+    )
+    assert r.status_code in (200, 202), r.text
+    cv_path = db.query(Profile).filter(Profile.user_id == holder[0]).one().cv_file_path
+    _set_cap(monkeypatch, _seats(db))  # full
+    waiting = _landing(1)[0]
+    assert _hit(client, *waiting).status_code == 403
+
+    def identity_delete_takes_a_moment(uid: str) -> bool:
+        time.sleep(0.25)
+        return True
+
+    monkeypatch.setattr(supabase_admin, "delete_user", identity_delete_takes_a_moment)
+    out = _release(
+        client,
+        [_erasure(holder)] * 3 + [_erasure(waiting)] * 3 + _first_wave([holder]),
+    )
+    assert {code for code, _, _ in out} <= {200, 401, 404}, _tally(out)
+    # An erasure that arrives after another one finished meets 401.
+    for answers in (out[:3], out[3:6]):
+        assert all(code in (200, 401) for code, _, _ in answers) and 200 in [
+            code for code, _, _ in answers
+        ], answers
+
+    _assert_erased(db, holder[0])
+    _assert_erased(db, waiting[0])
+    assert not Path(cv_path).exists(), "the CV file is gone"
+    rows = db.query(SignupWaitlist).filter(SignupWaitlist.supabase_uid == waiting[0]).all()
+    assert len(rows) == 1 and rows[0].left_at is not None, "left once, as a tombstone"
+    assert not [m for m in (rec.getMessage() for rec in caplog.records) if "INCOMPLETE" in m], (
+        "a false INCOMPLETE alarm was raised"
+    )
 
 
 def test_ac_5_race_admission_during_erasure(client, db, monkeypatch):
