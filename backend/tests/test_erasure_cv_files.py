@@ -1,0 +1,751 @@
+"""Erasure must delete every stored CV file — or say that it did not.
+
+Four contract tests (AC-1..AC-4), one module-level function each so the
+node ids are exactly ...::test_ac_1 .. test_ac_4:
+
+  AC-1  SupabaseStorage.delete tells three outcomes apart: deleted
+        (200/204 -> True), absent (404/400 carrying Supabase's
+        NoSuchKey / 'Object not found' body -> False), and everything
+        else — 500/403/429, a missing bucket, a body that is not the
+        absent-object one, a connection error — raises naming the
+        status and never the service key.
+  AC-2  DELETE /api/v1/account/delete answers 200 only when every
+        stored file of the person is gone, on the first call and on
+        every retry: keys are remembered in pending_file_deletions
+        before the rows die, and a key is forgotten only once its file
+        is deleted or does not exist.
+  AC-3  A CV replaced by a re-upload whose deletion failed is not lost:
+        its key is remembered, so the account deletion takes the file.
+  AC-4  The pending_file_deletions table: shape, the migration that
+        creates it, LOCKED_SERVICE_TABLES membership, and that the
+        service session (never a request session) remembers keys —
+        twice in a row and from four threads at once.
+"""
+
+import shutil
+import tempfile
+import threading
+import uuid
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import Integer, String, Uuid
+
+from app.core.database import SessionLocal, engine
+from app.main import app
+
+BUCKET = "cvs"
+
+# The fake Supabase service key, assembled at runtime — never a literal
+# that reads like a credential.
+SERVICE_KEY = "sb-" + "k" * 40
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _schema():
+    """Alembic owns the suite's schema, and this module's table must
+    exist even when the node under test runs alone (test_ac_4 never
+    touches a route, so no TestClient lifespan has run for it)."""
+    from app.core.database import init_db
+
+    init_db()
+    yield
+
+
+@pytest.fixture(scope="module")
+def client():
+    """Same shape as test_multiuser's: TestClient lifespan runs init_db
+    (alembic owns the schema — create_all cannot order the FK cycle)."""
+    with TestClient(app) as c:
+        yield c
+    engine.dispose()
+
+
+@pytest.fixture()
+def db():
+    session = SessionLocal()
+    yield session
+    session.rollback()
+    session.close()
+
+
+# Captured at import: _mount may be asked to swap handlers several times
+# inside one test, and each swap must wrap the REAL constructor — not the
+# previous swap (whose handler would keep answering).
+_REAL_CLIENT = httpx.Client
+
+
+def _mount(monkeypatch, handler):
+    """Every httpx.Client the process builds answers through `handler`
+    (httpx.MockTransport) — Supabase Storage's REST calls included. The
+    suite never leaves the machine; traffic the handler does not own
+    gets whatever answer it hands back."""
+    def factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return _REAL_CLIENT(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", factory)
+
+
+class FakeBucket:
+    """A private Supabase Storage bucket behind httpx.MockTransport.
+
+    Objects live in a dict keyed by "<bucket>/<object path>" — the same
+    shape SupabaseStorage returns as its storage key. While `broken` is
+    set every DELETE answers 500 (the outage under test); an object that
+    is not there answers 404 with Supabase's NoSuchKey body, exactly as
+    the real service does.
+    """
+
+    def __init__(self):
+        self.objects: dict[str, bytes] = {}
+        self.broken = False
+        self.delete_requests: list[str] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/storage/v1/object/" not in url:
+            return httpx.Response(200, json={"ok": True})  # unrelated traffic
+        path = url.split("/storage/v1/object/", 1)[1]
+        if request.method == "POST":
+            self.objects[path] = request.content
+            return httpx.Response(200, json={"Key": path})
+        if request.method == "GET":
+            if path in self.objects:
+                return httpx.Response(200, content=self.objects[path])
+            return httpx.Response(
+                404, json={"code": "NoSuchKey", "message": "Object not found"}
+            )
+        if request.method == "DELETE":
+            self.delete_requests.append(path)
+            if self.broken:
+                return httpx.Response(500, text="storage backend unavailable")
+            if path in self.objects:
+                del self.objects[path]
+                return httpx.Response(200, json={"ok": True})
+            return httpx.Response(
+                404, json={"code": "NoSuchKey", "message": "Object not found"}
+            )
+        return httpx.Response(405, text="unsupported")
+
+
+def _fake_bucket_storage(monkeypatch, bucket: FakeBucket):
+    """The REAL SupabaseStorage, pointed at a fake bucket: the settings
+    it reads are patched, its HTTP goes through httpx.MockTransport."""
+    from app.core.config import settings
+    from app.services.storage import SupabaseStorage
+
+    monkeypatch.setattr(settings, "SUPABASE_URL", "https://storage-test.example")
+    monkeypatch.setattr(settings, "SUPABASE_SERVICE_KEY", SERVICE_KEY)
+    monkeypatch.setattr(settings, "SUPABASE_STORAGE_BUCKET", BUCKET)
+    monkeypatch.setattr(settings, "STORAGE_BACKEND", "supabase")
+    _mount(monkeypatch, bucket.handler)
+    return SupabaseStorage()
+
+
+def _plain_pdf(monkeypatch):
+    """CV parsing is not under test here: the 'PDF' carries its text."""
+    from app.services.file_service import FileService
+
+    monkeypatch.setattr(
+        FileService, "validate_pdf", staticmethod(lambda c, max_size_mb=5: True)
+    )
+    monkeypatch.setattr(
+        FileService,
+        "extract_text_from_pdf",
+        staticmethod(lambda c: c[len(b"%PDF-1.4 "):].decode("utf-8")),
+    )
+
+
+def _upload(client, text="A CV with text in it."):
+    return client.post(
+        "/api/v1/profile/upload",
+        files={
+            "file": (
+                f"cv-{uuid.uuid4().hex[:6]}.pdf",
+                b"%PDF-1.4 " + text.encode("utf-8"),
+                "application/pdf",
+            )
+        },
+    )
+
+
+def _remembered(db, uid) -> set[str]:
+    from app.models import PendingFileDeletion
+
+    return {
+        key
+        for (key,) in db.query(PendingFileDeletion.storage_key)
+        .filter(PendingFileDeletion.supabase_uid == uid)
+        .all()
+    }
+
+
+# --- AC-1 -----------------------------------------------------------------
+
+
+def test_ac_1(monkeypatch):
+    """Three outcomes, told apart: deleted (200/204 -> True), absent
+    (404/400 with Supabase's NoSuchKey / 'Object not found' body ->
+    False), everything else raises naming the status — never the service
+    key. LocalStorage is unchanged."""
+    from app.services.storage import LocalStorage
+
+    key = f"{BUCKET}/cv-{uuid.uuid4().hex[:10]}.pdf"
+
+    def mount(status, body):
+        """The real backend, with storage answering exactly one canned
+        response to the DELETE under test."""
+        from app.services.storage import SupabaseStorage
+
+        _mount(
+            monkeypatch, lambda request: httpx.Response(status, content=body)
+        )
+        return SupabaseStorage()
+
+    # Deleted: 200 and 204 are both "something was removed".
+    for status in (200, 204):
+        assert mount(status, b"").delete(key) is True, (
+            f"a {status} answer must read as 'deleted'"
+        )
+
+    # Absent: 404 or 400 (Supabase's older form) whose body is the
+    # service's own 'this object does not exist'.
+    absent = [
+        (404, b'{"code": "NoSuchKey"}'),
+        (
+            400,
+            b'{"statusCode": "404", "error": "not_found", '
+            b'"message": "Object not found"}',
+        ),
+    ]
+    for status, body in absent:
+        assert mount(status, body).delete(key) is False, (
+            f"a {status} NoSuchKey answer must read as 'nothing to delete'"
+        )
+
+    # Everything else raises — including 404/400 answers that are about
+    # something else (a missing bucket, a bare Not Found, an HTML error
+    # page from a proxy).
+    other = [
+        (500, b'{"message": "internal error"}'),
+        (403, b'{"message": "not allowed"}'),
+        (429, b'{"message": "rate limited"}'),
+        (404, b'{"code": "NoSuchBucket", "message": "Bucket not found"}'),
+        (
+            400,
+            b'{"statusCode": "404", "error": "Bucket not found", '
+            b'"message": "Bucket not found"}',
+        ),
+        (404, b'{"statusCode": "404", "error": "Not Found"}'),
+        (404, b"<html><body>Not Found</body></html>"),
+    ]
+    for status, body in other:
+        with pytest.raises(Exception) as excinfo:
+            mount(status, body).delete(key)
+        message = str(excinfo.value)
+        assert str(status) in message, (
+            f"a {status} answer must raise naming the status, got {message!r}"
+        )
+        assert SERVICE_KEY not in message, (
+            f"the raised error names the service key: {message!r}"
+        )
+
+    # A connection error propagates too — swallowing it is what made
+    # every failure read as 'nothing to delete'.
+    def refuse(request):
+        raise httpx.ConnectError("mock transport refuses the call")
+
+    from app.core.config import settings
+    from app.services.storage import SupabaseStorage
+
+    monkeypatch.setattr(settings, "SUPABASE_URL", "https://storage-test.example")
+    monkeypatch.setattr(settings, "SUPABASE_SERVICE_KEY", SERVICE_KEY)
+    monkeypatch.setattr(settings, "SUPABASE_STORAGE_BUCKET", BUCKET)
+    _mount(monkeypatch, refuse)
+    with pytest.raises(httpx.HTTPError) as excinfo:
+        SupabaseStorage().delete(key)
+    assert SERVICE_KEY not in str(excinfo.value)
+
+    # LocalStorage is unchanged: a file that is there goes (True), a
+    # path that is not returns False, and neither raises.
+    local_dir = Path(tempfile.mkdtemp())
+    try:
+        present = local_dir / "present.pdf"
+        present.write_bytes(b"%PDF-1.4 local")
+        assert LocalStorage().delete(str(present)) is True
+        assert LocalStorage().delete(str(present)) is False
+    finally:
+        shutil.rmtree(local_dir, ignore_errors=True)
+
+
+# --- AC-4 -----------------------------------------------------------------
+
+EXPECTED_COLUMNS = {"id", "supabase_uid", "storage_key", "created_at"}
+
+
+def test_ac_4(db, monkeypatch, tmp_path):
+    """The pending_file_deletions table: created by one migration whose
+    file name says so (found by name, so later migrations do not turn
+    this red), a locked service table in rls_sql and in no other list,
+    unwritable by a request session on Postgres — and remembering a key
+    twice, even from four threads at once, is not an error."""
+    from alembic.config import Config as AlembicConfig
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import create_engine
+    from sqlalchemy import inspect as sa_inspect
+
+    from alembic import command
+    from app.core import rls_sql
+    from app.models import PendingFileDeletion
+    from app.services import file_deletions
+
+    # --- the migration: exactly one *_pending_file_deletions* file, on
+    # the head's lineage, revising a real revision of the chain ---
+    backend_dir = Path(__file__).resolve().parent.parent
+    versions = backend_dir / "alembic" / "versions"
+    files = sorted(p.name for p in versions.glob("*_pending_file_deletions*.py"))
+    assert files, "no migration file name contains '_pending_file_deletions'"
+    script = ScriptDirectory.from_config(
+        AlembicConfig(str(backend_dir / "alembic.ini"))
+    )
+    heads = script.get_heads()
+    assert len(heads) == 1, f"the alembic graph forked: {heads}"
+    lineage = list(script.iterate_revisions(heads[0], "base"))
+    found = [
+        rev for rev in lineage
+        if "_pending_file_deletions" in Path(rev.path).name
+    ]
+    assert len(found) == 1, (
+        f"expected exactly one migration file named "
+        f"*_pending_file_deletions* on the head's lineage, found "
+        f"{[Path(rev.path).name for rev in found]}"
+    )
+    revision = found[0]
+    target = revision.down_revision
+    assert isinstance(target, str) and target, (
+        "the migration has no down_revision to downgrade to"
+    )
+    assert script.get_revision(target) is not None, (
+        "the migration does not revise a real revision of the chain"
+    )
+
+    # --- upgrade and downgrade, on a throwaway SQLite file ---
+    url = f"sqlite:///{tmp_path / 'pending_file_deletions.db'}"
+    cfg = AlembicConfig(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", url)
+    command.upgrade(cfg, "head")
+    scratch = create_engine(url)
+    try:
+        inspector = sa_inspect(scratch)
+        assert "pending_file_deletions" in inspector.get_table_names()
+        columns = inspector.get_columns("pending_file_deletions")
+        assert {c["name"] for c in columns} == EXPECTED_COLUMNS, (
+            f"the migration built something else: "
+            f"{sorted(c['name'] for c in columns)}"
+        )
+        indexed = {
+            tuple(i["column_names"])
+            for i in inspector.get_indexes("pending_file_deletions")
+        }
+        assert ("supabase_uid",) in indexed, (
+            "supabase_uid carries no index — every erasure retry and "
+            "every operator lookup scans the table"
+        )
+        # SQLite exposes a UNIQUE constraint through get_unique_constraints
+        # (its implicit auto-index is not listed); Postgres through the
+        # unique index. Either shape satisfies "one row per key".
+        unique_backed = {
+            tuple(i["column_names"])
+            for i in inspector.get_indexes("pending_file_deletions")
+            if i["unique"]
+        } | {
+            tuple(c["column_names"])
+            for c in inspector.get_unique_constraints("pending_file_deletions")
+        }
+        assert ("storage_key",) in unique_backed, "storage_key is not unique"
+
+        command.downgrade(cfg, target)
+        assert "pending_file_deletions" not in sa_inspect(
+            scratch
+        ).get_table_names(), (
+            "the downgrade to its own down_revision left the table behind"
+        )
+    finally:
+        scratch.dispose()
+    assert len(script.get_heads()) == 1, "still exactly one head after all of that"
+
+    # --- the model's shape: no user_id, uid-keyed, unique key ---
+    cols = PendingFileDeletion.__table__.c
+    assert set(cols.keys()) == EXPECTED_COLUMNS, sorted(cols.keys())
+    assert cols["id"].primary_key and isinstance(cols["id"].type, Integer)
+    assert isinstance(cols["supabase_uid"].type, Uuid), (
+        "supabase_uid must be a Uuid column — it keys the person"
+    )
+    assert not cols["supabase_uid"].nullable and cols["supabase_uid"].index
+    assert not cols["storage_key"].nullable and cols["storage_key"].unique
+    assert isinstance(cols["storage_key"].type, String)
+    assert not cols["created_at"].nullable
+    assert "user_id" not in cols, (
+        "a user_id column would put the table in the RLS own_rows list "
+        "(test_units requires it) and make it readable by request "
+        "sessions — it holds storage keys and must not be"
+    )
+
+    # --- a locked service table, and in no other list ---
+    assert "pending_file_deletions" in rls_sql.LOCKED_SERVICE_TABLES, (
+        "pending_file_deletions must be a locked service table: only the "
+        "service session may read or write it"
+    )
+    for name in ("USER_TABLES", "ALL_RLS_TABLES", "SHARED_READ_TABLES"):
+        listing = getattr(rls_sql, name)
+        assert "pending_file_deletions" not in listing, (
+            f"pending_file_deletions is listed in rls_sql.{name} — that "
+            "would hand request sessions access to the table"
+        )
+
+    # --- Postgres: the request session can neither see nor touch it ---
+    if engine.dialect.name == "postgresql":
+        from sqlalchemy.exc import DBAPIError
+
+        from app.core.database import RequestSessionLocal
+
+        uid = uuid.uuid4()
+        file_deletions.remember_pending_deletion(uid, f"{BUCKET}/pg-probe.pdf")
+        try:
+            with RequestSessionLocal() as session:
+                session.info["rls_sub"] = uid
+                assert session.query(PendingFileDeletion).all() == [], (
+                    "a request session can read remembered storage keys — "
+                    "RLS must deny every row"
+                )
+                session.rollback()
+                for action in ("insert", "update", "delete"):
+                    with pytest.raises(DBAPIError, match="permission denied"):
+                        if action == "insert":
+                            session.add(PendingFileDeletion(
+                                supabase_uid=uid,
+                                storage_key=f"{BUCKET}/intruder.pdf",
+                            ))
+                            session.commit()
+                        elif action == "update":
+                            session.query(PendingFileDeletion).update(
+                                {"storage_key": f"{BUCKET}/rewritten.pdf"}
+                            )
+                            session.commit()
+                        else:
+                            session.query(PendingFileDeletion).delete()
+                            session.commit()
+                    session.rollback()
+        finally:
+            db.query(PendingFileDeletion).filter(
+                PendingFileDeletion.supabase_uid == uid
+            ).delete()
+            db.commit()
+
+    # --- remembering twice in a row is not an error, and neither is
+    # remembering the same key from four threads at once ---
+    uid = uuid.uuid4()
+    twice = f"{BUCKET}/twice-{uuid.uuid4().hex[:8]}.pdf"
+    assert file_deletions.remember_pending_deletion(uid, twice) is True
+    assert file_deletions.remember_pending_deletion(uid, twice) is False, (
+        "remembering a key that is already remembered must be a no-op, "
+        "not an error — two requests can race the same re-upload"
+    )
+    assert _remembered(db, uid) == {twice}
+
+    raced = f"{BUCKET}/raced-{uuid.uuid4().hex[:8]}.pdf"
+    errors = []
+
+    def contender():
+        try:
+            file_deletions.remember_pending_deletion(uid, raced)
+        except Exception as exc:  # noqa: BLE001 — the assertion names it
+            errors.append(exc)
+
+    threads = [threading.Thread(target=contender) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert not errors, f"concurrent remembers failed: {errors!r}"
+    rows = (
+        db.query(PendingFileDeletion)
+        .filter(PendingFileDeletion.storage_key == raced)
+        .all()
+    )
+    assert len(rows) == 1, f"one row for one key, got {len(rows)}"
+    db.query(PendingFileDeletion).filter(
+        PendingFileDeletion.supabase_uid == uid
+    ).delete()
+    db.commit()
+
+
+# --- AC-3 -----------------------------------------------------------------
+
+
+class _RefusedSession:
+    """A service session whose every write fails — the shape of 'the
+    insert into pending_file_deletions raised'."""
+
+    def add(self, *args, **kwargs):
+        raise RuntimeError("the pending_file_deletions insert failed")
+
+    def commit(self):
+        raise RuntimeError("the pending_file_deletions insert failed")
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def _profile_of(db, uid):
+    from app.models import Profile
+
+    db.expire_all()
+    return db.query(Profile).filter(Profile.user_id == uid).one()
+
+
+def test_ac_3(client, db, monkeypatch):
+    """A replaced CV whose deletion failed is not lost: the re-upload
+    succeeds, warns as today, and remembers the key — so erasing the
+    account takes that file too. An open draft keeps the replaced file
+    and remembers nothing."""
+    from app.models import ApplicationDraft, JobPosting
+    from app.services import file_deletions
+    from tests.auth_helpers import auth_client, register, stub_supabase_delete
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    stub_supabase_delete(monkeypatch)
+
+    def person(tag):
+        email = f"{tag}-{uuid.uuid4().hex[:6]}@test.example"
+        uid = uuid.UUID(register(client, email))
+        auth_client(client, email)
+        return uid
+
+    # --- the replaced file cannot be deleted: remember it, then erase ---
+    uid = person("ac3a")
+    first = _upload(client, "First CV: regulated operations in Lund.")
+    assert first.status_code in (200, 202), first.text
+    first_key = _profile_of(db, uid).cv_file_path
+    assert first_key in bucket.objects
+
+    bucket.broken = True
+    second = _upload(client, "Second CV: regulated operations in Malmö.")
+    assert second.status_code in (200, 202), second.text
+    second_key = _profile_of(db, uid).cv_file_path
+    assert second_key != first_key
+    assert set(bucket.objects) == {first_key, second_key}, (
+        "the outage must not cost the NEW CV — the upload succeeds with "
+        "both files stored"
+    )
+    assert _remembered(db, uid) == {first_key}, (
+        "the replaced file's key was not remembered — nothing points at "
+        "it any more and it stays stored for good"
+    )
+
+    bucket.broken = False
+    erased = client.delete("/api/v1/account/delete")
+    assert erased.status_code == 200, erased.text
+    assert bucket.objects == {}, (
+        f"erasure left files behind: {sorted(bucket.objects)}"
+    )
+    assert _remembered(db, uid) == set()
+
+    # --- remembering fails too: the upload still succeeds ---
+    uid = person("ac3b")
+    first = _upload(client, "First CV: QA in Uppsala.")
+    assert first.status_code in (200, 202), first.text
+    first_key = _profile_of(db, uid).cv_file_path
+    bucket.broken = True
+    monkeypatch.setattr(file_deletions, "SessionLocal", lambda: _RefusedSession())
+    try:
+        second = _upload(client, "Second CV: QA in Uppsala, wider scope.")
+        assert second.status_code in (200, 202), second.text
+        assert _profile_of(db, uid).cv_file_path != first_key
+    finally:
+        monkeypatch.setattr(file_deletions, "SessionLocal", SessionLocal)
+        bucket.broken = False
+
+    # --- an open draft still using the replaced file keeps it ---
+    uid = person("ac3c")
+    first = _upload(client, "First CV: data engineering in Göteborg.")
+    assert first.status_code in (200, 202), first.text
+    first_key = _profile_of(db, uid).cv_file_path
+    job = JobPosting(
+        source="manual",
+        source_id=f"ac3-{uuid.uuid4().hex[:8]}",
+        title="Dev",
+        company="X",
+        url=f"https://x/{uuid.uuid4().hex[:6]}",
+        status="matched",
+    )
+    db.add(job)
+    db.flush()
+    db.add(ApplicationDraft(
+        user_id=uid, job_id=job.id, cv_file_path=first_key,
+        cover_letter="letter", tailored_cv="cv", changes_summary="[]",
+        status="ready",
+    ))
+    db.commit()
+
+    bucket.delete_requests.clear()
+    second = _upload(client, "Second CV: data engineering in Göteborg.")
+    assert second.status_code in (200, 202), second.text
+    assert bucket.delete_requests == [], (
+        "a draft still needs its original CV — the re-upload must not "
+        "ask the bucket to delete it"
+    )
+    assert first_key in bucket.objects
+    assert _profile_of(db, uid).cv_file_path != first_key
+    assert _remembered(db, uid) == set(), (
+        "a kept file is not a pending deletion"
+    )
+
+
+# --- AC-2 -----------------------------------------------------------------
+
+
+def test_ac_2(client, db, monkeypatch, caplog):
+    """DELETE /api/v1/account/delete answers 200 only when every stored
+    file of the person is gone — on the first call and on every retry:
+    keys are remembered before the rows die, a file that cannot be
+    deleted keeps the route at 500 (rows gone, user still active, alarm
+    naming the surviving keys), and a retry tries the remembered keys
+    and nobody else's."""
+    import logging
+
+    from app.models import Profile, User
+    from app.services import file_deletions
+    from tests.auth_helpers import auth_client, register, stub_supabase_delete
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    stub_supabase_delete(monkeypatch)
+
+    def person(tag):
+        email = f"{tag}-{uuid.uuid4().hex[:6]}@test.example"
+        uid = uuid.UUID(register(client, email))
+        auth_client(client, email)
+        return uid, email
+
+    def become(email):
+        """Every request the client makes is the person whose token it
+        holds — switch deliberately, never by accident."""
+        auth_client(client, email)
+
+    def erasure():
+        """TestClient re-raises the route's 500 as the exception it is;
+        a 200 is returned as the response."""
+        return client.delete("/api/v1/account/delete")
+
+    # --- the OTHER person first: one file, plus a replaced CV that
+    # could not be deleted and is therefore remembered ---
+    other, other_email = person("ac2b")
+    first = _upload(client, "B's first CV: payroll.")
+    assert first.status_code in (200, 202), first.text
+    bucket.broken = True
+    second = _upload(client, "B's second CV: payroll, wider.")
+    assert second.status_code in (200, 202), second.text
+    bucket.broken = False
+    other_files = set(bucket.objects)
+    other_keys = _remembered(db, other)
+    assert other_keys, "setup: the other person's replaced CV must be remembered"
+
+    # --- the person under test, one stored CV ---
+    uid, email = person("ac2a")
+    first = _upload(client, "A's first CV: warehouse logistics.")
+    assert first.status_code in (200, 202), first.text
+    key = _profile_of(db, uid).cv_file_path
+
+    # --- the bucket stops deleting: erasure fails loudly, twice ---
+    bucket.broken = True
+    caplog.clear()
+    with caplog.at_level(logging.CRITICAL):
+        with pytest.raises(RuntimeError, match="surviving storage keys") as raised:
+            erasure()
+    alarms = [
+        r for r in caplog.records if "GDPR erasure INCOMPLETE" in r.getMessage()
+    ]
+    assert alarms, "the failed file deletion fired no INCOMPLETE alarm"
+    alarm_text = " ".join(
+        [alarms[0].getMessage(), alarms[0].exc_text or ""]
+    )
+    assert key in alarm_text, "the alarm does not name the surviving key"
+    assert "cannot reconstruct" not in alarm_text, (
+        "the alarm still claims a retry cannot reconstruct the keys — "
+        "it can, they are remembered"
+    )
+
+    db.expire_all()
+    assert key in bucket.objects, "the file is gone but the route said 500"
+    assert db.query(Profile).filter(Profile.user_id == uid).count() == 0, (
+        "the person's rows must be gone before the files are tried"
+    )
+    assert db.query(User).filter(User.id == uid).one().is_active is True, (
+        "the users row must stay active so the person can retry"
+    )
+    assert _remembered(db, uid) == {key}
+
+    with pytest.raises(RuntimeError, match="surviving storage keys"):
+        erasure()
+    assert key in bucket.objects
+    assert _remembered(db, uid) == {key}
+
+    # --- the bucket recovers: the retry converges, and only for this
+    # person ---
+    bucket.broken = False
+    done = erasure()
+    assert done.status_code == 200, done.text
+    assert key not in bucket.objects
+    assert _remembered(db, uid) == set()
+    assert set(bucket.objects) == other_files, (
+        "erasing one person touched another person's files"
+    )
+    assert _remembered(db, other) == other_keys, (
+        "erasing one person forgot another person's remembered key"
+    )
+
+    # --- the tombstone that finally applied now revokes the token ---
+    assert client.get("/api/v1/profile/me").status_code == 401
+
+    # --- a file that is already missing does not stop an erasure ---
+    uid, _email = person("ac2c")
+    first = _upload(client, "C's CV: school administration.")
+    assert first.status_code in (200, 202), first.text
+    key = _profile_of(db, uid).cv_file_path
+    bucket.objects.pop(key)  # vanished outside our control
+    done = erasure()
+    assert done.status_code == 200, done.text
+    assert _remembered(db, uid) == set(), (
+        "a key whose object does not exist must be forgotten, not kept"
+    )
+
+    # --- the order: remembering happens BEFORE the rows die ---
+    uid, _email = person("ac2d")
+    first = _upload(client, "D's CV: railway signalling.")
+    assert first.status_code in (200, 202), first.text
+    key = _profile_of(db, uid).cv_file_path
+    monkeypatch.setattr(file_deletions, "SessionLocal", lambda: _RefusedSession())
+    with pytest.raises(RuntimeError, match="pending_file_deletions insert failed"):
+        erasure()
+    db.expire_all()
+    assert db.query(Profile).filter(Profile.user_id == uid).count() == 1, (
+        "the rows died before the keys were remembered — a failure "
+        "there must leave the person exactly as they were"
+    )
+    assert key in bucket.objects
+    monkeypatch.setattr(file_deletions, "SessionLocal", SessionLocal)
+    done = erasure()
+    assert done.status_code == 200, done.text
+    db.expire_all()
+    assert db.query(Profile).filter(Profile.user_id == uid).count() == 0
+    assert key not in bucket.objects

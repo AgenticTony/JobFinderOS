@@ -65,6 +65,12 @@ LOCKED_SERVICE_TABLES = [
     "system_locks",
     "alembic_version",
     "signup_waitlist",
+    # Erasure's memory of storage keys it could not delete yet. It holds
+    # no user_id column (that would put it in the own_rows list and make
+    # it readable by request sessions) and no request ever needs it: the
+    # erasure and the re-upload paths read and write it on the service
+    # session, and a key leaves it only when its file is gone.
+    "pending_file_deletions",
 ]
 
 

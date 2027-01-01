@@ -348,8 +348,12 @@ def _retire_replaced_cv(db: Session, user_id, replaced_path: str) -> None:
     that outlived GDPR deletion. Kept alive ONLY when a still-open draft
     snapshotted it: that draft's package must be able to attach the CV it
     was tailored from (erasure sweeps snapshot paths when the account
-    dies). Best-effort by design — a storage hiccup logs a warning and
-    never fails the upload (the new object is already stored).
+    dies, and a kept file is never a pending deletion). Best-effort by
+    design — a storage hiccup logs a warning and never fails the upload
+    (the new object is already stored) — but the failed key is
+    REMEMBERED (pending_file_deletions), so the person's account
+    deletion still finds and deletes that file instead of leaving it
+    stored for good with nothing pointing at it.
     """
     from app.models import ApplicationDraft
     from app.services.storage import get_storage
@@ -378,6 +382,31 @@ def _retire_replaced_cv(db: Session, user_id, replaced_path: str) -> None:
             "Could not delete replaced CV object %s (user=%s) — the new CV "
             "is stored; orphan cleanup did not complete: %s",
             replaced_path, user_id, e,
+        )
+        _remember_failed_cv_deletion(user_id, replaced_path, e)
+
+
+def _remember_failed_cv_deletion(user_id, storage_path: str, cause: Exception) -> None:
+    """Remember a storage key whose object could not be deleted, so the
+    person's erasure retries it later (app/services/file_deletions.py).
+    Best-effort like the cleanup it backs up: a database hiccup here
+    must not fail an upload that has already succeeded — it is logged
+    (the operator's only signal that this file is now an orphan)."""
+    from app.services.file_deletions import remember_pending_deletion
+
+    try:
+        if remember_pending_deletion(user_id, storage_path):
+            logger.info(
+                "Remembered replaced CV object %s (user=%s) — its deletion "
+                "failed and erasure must come back for it",
+                storage_path, user_id,
+            )
+    except Exception as remember_error:  # noqa: BLE001 — never fail the upload
+        logger.warning(
+            "Could not remember the replaced CV object %s (user=%s) either "
+            "— deletion failed (%s) and the key was not stored (%s); the "
+            "file is an orphan the operator must purge",
+            storage_path, user_id, cause, remember_error,
         )
 
 
