@@ -25,7 +25,9 @@ node ids are exactly ...::test_ac_1 .. test_ac_4:
 import shutil
 import tempfile
 import threading
+import time
 import uuid
+from collections import Counter
 from pathlib import Path
 
 import httpx
@@ -97,12 +99,25 @@ class FakeBucket:
     set every DELETE answers 500 (the outage under test); an object that
     is not there answers 404 with Supabase's NoSuchKey body, exactly as
     the real service does.
+
+    `delay` is how long a DELETE takes: real storage is not instant, and
+    a stand-in that answers at once hides every pool fault. Only the
+    buckets in `buckets` exist: any other answers 404 'Bucket not found'
+    and an empty name 400 'Bucket name invalid', the service's own answers
+    (supabase/storage: from() in src/storage/storage.ts, findBucketById in
+    src/storage/database/pg.ts). Safe under a burst (one lock, no sleep
+    inside). While `broken` is not set, the keys in `refuse` still answer
+    500.
     """
 
-    def __init__(self):
+    def __init__(self, delay: float = 0.0):
         self.objects: dict[str, bytes] = {}
         self.broken = False
+        self.refuse: set[str] = set()
         self.delete_requests: list[str] = []
+        self.delay = delay
+        self.buckets = {BUCKET}
+        self._lock = threading.Lock()
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -110,7 +125,8 @@ class FakeBucket:
             return httpx.Response(200, json={"ok": True})  # unrelated traffic
         path = url.split("/storage/v1/object/", 1)[1]
         if request.method == "POST":
-            self.objects[path] = request.content
+            with self._lock:
+                self.objects[path] = request.content
             return httpx.Response(200, json={"Key": path})
         if request.method == "GET":
             if path in self.objects:
@@ -119,12 +135,36 @@ class FakeBucket:
                 404, json={"code": "NoSuchKey", "message": "Object not found"}
             )
         if request.method == "DELETE":
-            self.delete_requests.append(path)
-            if self.broken:
-                return httpx.Response(500, text="storage backend unavailable")
-            if path in self.objects:
-                del self.objects[path]
-                return httpx.Response(200, json={"ok": True})
+            with self._lock:
+                self.delete_requests.append(path)
+            time.sleep(self.delay)
+            with self._lock:
+                if self.broken or path in self.refuse:
+                    return httpx.Response(500, text="storage backend unavailable")
+                bucket = path.partition("/")[0]
+                if not bucket:
+                    return httpx.Response(
+                        400,
+                        json={
+                            "statusCode": "400",
+                            "error": "Invalid Input",
+                            "code": "InvalidBucketName",
+                            "message": "Bucket name invalid",
+                        },
+                    )
+                if bucket not in self.buckets:
+                    return httpx.Response(
+                        404,
+                        json={
+                            "statusCode": "404",
+                            "code": "NoSuchBucket",
+                            "error": "NoSuchBucket",
+                            "message": "Bucket not found",
+                        },
+                    )
+                if path in self.objects:
+                    del self.objects[path]
+                    return httpx.Response(200, json={"ok": True})
             return httpx.Response(
                 404, json={"code": "NoSuchKey", "message": "Object not found"}
             )
@@ -749,3 +789,491 @@ def test_ac_2(client, db, monkeypatch, caplog):
     db.expire_all()
     assert db.query(Profile).filter(Profile.user_id == uid).count() == 0
     assert key not in bucket.objects
+
+
+# --- Review round 1: the connection pool, and keys that are no bucket keys
+#
+# Remembering a key opens a SERVICE session. While the request session
+# still held its own pooled connection (QueuePool: 5 + 10, and a checkout
+# waits 30 s) that second session was one connection too many: from about
+# fifteen requests at once every request held one and waited for another.
+# An erasure answered 500 with the identity already deleted; a re-upload
+# answered 200 and had NOT remembered the file it replaced. The
+# stand-ins here are slow where the real services are slow — with ones
+# that answer at once the pool never fills, and the fault does not show.
+
+_DELETE = "/api/v1/account/delete"
+
+# A burst still running this long is not slow, it is stalled: the fault
+# the burst tests pin is the pool's 30 s checkout timeout, and the limit
+# sits under it.
+_BURST_LIMIT_SECONDS = 20
+
+
+def _tally(out) -> str:
+    """What a burst answered — the assertion message of the burst tests."""
+    codes = Counter(str(code) for code, _, _ in out)
+    raised = [body for code, body, _ in out if code == "EXC"][:2]
+    slowest = max(seconds for _, _, seconds in out)
+    return f"{dict(codes)}, slowest {slowest} s, raised {raised}"
+
+
+def _burst(client, calls, limit=_BURST_LIMIT_SECONDS):
+    """Start every call at the same moment, each on its own thread, and
+    return one (code, body, seconds) per call, in the order given. A call
+    is (method, path, headers[, kwargs]). A call the app raised on comes
+    back as ("EXC", repr of the exception): TestClient re-raises a 500
+    instead of answering it.
+
+    Bounded. A call that passes `limit` fails the test as stalled — the
+    stragglers are waited out first, so that the message can say what they
+    answered and a stalled burst does not leak into the next test.
+    """
+    out = [None] * len(calls)
+    gate = threading.Barrier(len(calls))
+
+    def go(i, call):
+        gate.wait(10)
+        began = time.monotonic()
+        try:
+            resp = getattr(client, call[0])(
+                call[1], headers=call[2], **(call[3] if len(call) > 3 else {})
+            )
+            try:
+                body = resp.json()
+            except ValueError:
+                body = resp.text[:200]
+            answer = (resp.status_code, body)
+        except Exception as exc:  # noqa: BLE001 — the caller asserts on it
+            answer = ("EXC", repr(exc)[:300])
+        out[i] = (*answer, round(time.monotonic() - began, 1))
+
+    threads = [
+        threading.Thread(target=go, args=(i, call)) for i, call in enumerate(calls)
+    ]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + limit + 45
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    answered = [answer for answer in out if answer is not None]
+    assert len(answered) == len(calls), (
+        f"a call never answered — hung; the calls that did: {_tally(answered)}"
+    )
+    stalled = [call[1] for call, answer in zip(calls, out) if answer[2] > limit]
+    assert not stalled, (
+        f"{len(stalled)} of {len(calls)} calls took longer than {limit} s — "
+        f"stalled, not slow; the burst answered: {_tally(out)}"
+    )
+    return out
+
+
+def _seated(db, cv_key=None):
+    """A signed-in person as (uid, headers for their requests). With
+    `cv_key`, the object stored there is their profile's CV."""
+    from app.models import Profile
+    from tests.auth_helpers import get_or_create_user, mint_token
+
+    email = f"p-{uuid.uuid4().hex[:8]}@test.example"
+    uid = get_or_create_user(email)
+    if cv_key is not None:
+        db.query(Profile).filter(Profile.user_id == uid).update(
+            {"cv_file_path": cv_key}
+        )
+        db.commit()
+    return uid, {"Authorization": f"Bearer {mint_token(uid, email)}"}
+
+
+def _stored(bucket, content=b"%PDF-1.4 a CV") -> str:
+    """Put one object in the bucket; returns its key."""
+    key = f"{BUCKET}/{uuid.uuid4().hex}.pdf"
+    bucket.objects[key] = content
+    return key
+
+
+def _open_draft_on(db, uid, cv_key):
+    """An open draft of this person whose CV snapshot is the object at
+    `cv_key` — a second file of theirs that erasure has to sweep."""
+    from app.models import ApplicationDraft, JobPosting
+
+    job = JobPosting(
+        source="manual",
+        source_id=f"sweep-{uuid.uuid4().hex[:12]}",
+        title="Operations analyst",
+        company="Northbound Rail",
+        url=f"https://jobs.test/{uuid.uuid4().hex[:10]}",
+    )
+    db.add(job)
+    db.flush()
+    db.add(ApplicationDraft(
+        user_id=uid, job_id=job.id, cv_file_path=cv_key,
+        cover_letter="letter", tailored_cv="cv", changes_summary="[]",
+        status="ready",
+    ))
+    db.commit()
+
+
+def _erasure(person):
+    return ("delete", _DELETE, person[1])
+
+
+def _reupload(person):
+    return (
+        "post", "/api/v1/profile/upload", person[1],
+        {"files": {"file": (
+            f"cv-{uuid.uuid4().hex[:6]}.pdf",
+            b"%PDF-1.4 The CV that replaces the stored one.",
+            "application/pdf",
+        )}},
+    )
+
+
+def _page_load(person):
+    return ("get", "/api/v1/profile/me", person[1])
+
+
+def _identity_delete_takes(monkeypatch, seconds):
+    """The Supabase admin call is a round trip, not a stub."""
+    from app.services import supabase_admin
+
+    monkeypatch.setattr(
+        supabase_admin, "delete_user", lambda uid: time.sleep(seconds) or True
+    )
+
+
+def _rows_left(db, uid) -> dict:
+    """How many rows each per-user table still holds for this person."""
+    from app.models import (
+        AIJob,
+        AIUsage,
+        Application,
+        ApplicationDraft,
+        Feedback,
+        GmailScanState,
+        ManualJobCreator,
+        MatchResult,
+        OutcomeProposal,
+        Profile,
+    )
+
+    return {
+        model.__tablename__: db.query(model).filter(model.user_id == uid).count()
+        for model in (
+            AIJob, AIUsage, Application, ApplicationDraft, Feedback,
+            GmailScanState, ManualJobCreator, MatchResult, OutcomeProposal,
+            Profile,
+        )
+    }
+
+
+def _is_tombstone(db, uid) -> bool:
+    from app.models import User
+
+    db.expire_all()
+    row = db.get(User, uid)
+    return (
+        row is not None
+        and row.is_active is False
+        and row.email.startswith("erased-")
+    )
+
+
+def test_twenty_deletions_at_once(client, db, monkeypatch):
+    """Twenty people delete their accounts at the same moment, each with
+    two files stored (the profile's CV and an open draft's snapshot of an
+    earlier one). The identity delete takes half a second and each storage
+    delete a fifth, as the real services do. Every DELETE answers 200
+    'erased' well inside the time limit, no file and no row of theirs is
+    left, nothing is remembered, and their tokens meet 401.
+
+    At d808505 all 20 took over 30 s and most answered 500 (9 to 18 of 20
+    on Postgres, 9 to 20 on SQLite, by timing): remembering the keys opened
+    a service session while the request session still held its own
+    connection, and a request that cannot get a second one fails after its
+    identity is gone."""
+    bucket = FakeBucket(delay=0.2)
+    _fake_bucket_storage(monkeypatch, bucket)
+    _identity_delete_takes(monkeypatch, 0.5)
+
+    people = []
+    for _ in range(20):
+        person = _seated(db, _stored(bucket))
+        _open_draft_on(db, person[0], _stored(bucket))
+        people.append(person)
+    assert len(bucket.objects) == 40, "setup: two stored files per person"
+
+    # The pool the fault lives in: 5 + 10 connections, a 30 s checkout.
+    assert engine.pool.size() == 5 and engine.pool.timeout() == 30
+
+    out = _burst(client, [_erasure(person) for person in people])
+    assert all(
+        code == 200 and body["status"] == "erased" for code, body, _ in out
+    ), _tally(out)
+    assert bucket.objects == {}, f"files are left behind: {sorted(bucket.objects)}"
+    for uid, headers in people:
+        assert _is_tombstone(db, uid), "the users row is not the tombstone"
+        assert not any(_rows_left(db, uid).values()), (
+            f"rows of an erased person are left: {_rows_left(db, uid)}"
+        )
+        assert _remembered(db, uid) == set(), "a deleted file is still remembered"
+        assert client.get("/api/v1/profile/me", headers=headers).status_code == 401
+
+
+def test_fifteen_reuploads_at_once_while_storage_refuses(client, db, monkeypatch):
+    """Fifteen people replace their CV at the same moment while storage
+    answers 500 to every delete (a fifth of a second later), with fifteen
+    other people opening their profile in the same burst. Every upload
+    succeeds well inside the time limit with the new CV stored, every OLD
+    key is remembered, and the page loads answer 200 — nobody waits for
+    the others. Storage answers again: their erasures take the old files
+    too.
+
+    At d808505 the 15 uploads took over 30 s (200 for most, 500 for one in
+    most runs) and one old key in fifteen was remembered at most: the
+    request session sat on its connection through the storage call and the
+    remembering waited 30 s for one — and a remembering that fails is only
+    logged. Each replaced file was stored for good, with nothing pointing
+    at it."""
+    bucket = FakeBucket(delay=0.2)
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+
+    people = [(_seated(db, _stored(bucket))) for _ in range(15)]
+    old_keys = []
+    for person in people:
+        old_keys.append(_profile_of(db, person[0]).cv_file_path)
+
+    onlookers = [_seated(db) for _ in range(15)]
+
+    bucket.broken = True  # every DELETE answers 500
+    out = _burst(
+        client,
+        [_reupload(person) for person in people]
+        + [_page_load(person) for person in onlookers],
+    )
+    assert all(code in (200, 202) for code, _, _ in out[:15]), _tally(out[:15])
+    assert all(code == 200 for code, _, _ in out[15:]), _tally(out[15:])
+    for person, old_key in zip(people, old_keys):
+        uid = person[0]
+        new_key = _profile_of(db, uid).cv_file_path
+        assert new_key != old_key and new_key in bucket.objects
+        assert old_key in bucket.objects, "the outage cost the OLD CV"
+        assert _remembered(db, uid) == {old_key}, (
+            "the replaced file is stored and nothing points at it any more"
+        )
+
+    bucket.broken = False
+    out = _burst(client, [_erasure(person) for person in people])
+    assert all(code == 200 for code, _, _ in out), _tally(out)
+    assert bucket.objects == {}, f"files are left behind: {sorted(bucket.objects)}"
+    assert all(_remembered(db, person[0]) == set() for person in people)
+
+
+def test_deletions_uploads_and_page_loads_in_one_burst(client, db, monkeypatch):
+    """One burst, three kinds of request: sixteen erasures (identity delete
+    0.3 s, storage 0.2 s), sixteen CV replacements whose replaced file
+    storage refuses to delete, and fifteen other people simply opening
+    their profile — sixteen each, so either half of the fault alone fills
+    the pool (5 + 10). Everything answers as it would alone and nothing is
+    stalled: the erasures 200 with their files gone, the uploads 200/202
+    with every replaced key remembered, the page loads 200 — none the
+    slower for the others arriving at the same moment."""
+    bucket = FakeBucket(delay=0.2)
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    _identity_delete_takes(monkeypatch, 0.3)
+
+    deleters = [_seated(db, _stored(bucket)) for _ in range(16)]
+    uploaders = []
+    for _ in range(16):
+        old_key = _stored(bucket)
+        uploaders.append((_seated(db, old_key), old_key))
+    readers = [_seated(db) for _ in range(15)]
+    assert len(bucket.objects) == 32, "setup: a stored CV per deleter and uploader"
+    bucket.refuse = {old_key for _, old_key in uploaders}
+
+    out = _burst(
+        client,
+        [_erasure(person) for person in deleters]
+        + [_reupload(person) for person, _ in uploaders]
+        + [_page_load(person) for person in readers],
+    )
+    erasures, uploads, loads = out[:16], out[16:32], out[32:]
+    assert all(code == 200 for code, _, _ in erasures), _tally(erasures)
+    assert all(code in (200, 202) for code, _, _ in uploads), _tally(uploads)
+    assert all(code == 200 for code, _, _ in loads), _tally(loads)
+
+    still_stored = set()
+    for (uid, _headers), old_key in uploaders:
+        assert _remembered(db, uid) == {old_key}, (
+            "the replaced file is stored and nothing points at it any more"
+        )
+        still_stored |= {old_key, _profile_of(db, uid).cv_file_path}
+    assert set(bucket.objects) == still_stored, (
+        f"the burst stored or lost the wrong files: {sorted(bucket.objects)}"
+    )
+    assert all(_is_tombstone(db, person[0]) for person in deleters)
+
+
+def test_no_pooled_connection_is_held_while_a_second_session_opens(
+    client, db, monkeypatch
+):
+    """The mechanism, without a burst. A service session and a storage
+    call are the two places this work waits on something outside the
+    request: the first needs a second pooled connection, the second can
+    wait 30 s (the read timeout). At neither may the request session still
+    be holding its own connection.
+
+    A CV replacement is the exception to 'just release it': its route is
+    async and reads the session again ON THE EVENT LOOP, where a checkout
+    waits with the whole API behind it — requests parked between their
+    auth and their handler keep their connections, and nothing moves until
+    the pool timeout. So the connection has to be back before the upload's
+    worker thread ends. Measured where it matters, inside the stand-ins:
+    on an erasure, then on a replacement whose old file storage refuses to
+    delete."""
+    from app.api.v1 import profiles
+    from app.services import cv_service, file_deletions
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+
+    held = []  # (what is about to happen, connections the pool has out)
+
+    def service_session_probe():
+        held.append(("service session", engine.pool.checkedout()))
+        return SessionLocal()
+
+    real_handler = bucket.handler
+
+    def handler(request):
+        if request.method == "DELETE" and "/storage/v1/object/" in str(request.url):
+            held.append(("storage call", engine.pool.checkedout()))
+        return real_handler(request)
+
+    real_upload = cv_service.create_or_replace_profile_from_cv
+
+    def upload(*args, **kwargs):
+        profile = real_upload(*args, **kwargs)
+        held.append(("back on the event loop", engine.pool.checkedout()))
+        return profile
+
+    monkeypatch.setattr(file_deletions, "SessionLocal", service_session_probe)
+    monkeypatch.setattr(bucket, "handler", handler)
+    monkeypatch.setattr(profiles, "create_or_replace_profile_from_cv", upload)
+    _mount(monkeypatch, bucket.handler)
+
+    erasing = _seated(db, _stored(bucket))
+    replacing = _seated(db, _stored(bucket))
+    # Counted from here: whatever the rest of the suite has out stays out,
+    # and this request's own connection is one more.
+    baseline = engine.pool.checkedout()
+
+    assert client.delete(_DELETE, headers=erasing[1]).status_code == 200
+
+    bucket.broken = True
+    assert client.post(
+        "/api/v1/profile/upload", headers=replacing[1], **_reupload(replacing)[3]
+    ).status_code in (200, 202)
+
+    # Remember, list, forget (the erasure) and remember again (the
+    # replacement): four service sessions, two storage calls.
+    moments = Counter(what for what, _ in held)
+    assert moments["service session"] >= 4 and moments["storage call"] == 2, (
+        f"the probe did not see every moment: {held}"
+    )
+    assert moments["back on the event loop"] == 1 and held[-1][1] == baseline + 1, (
+        "the upload handed the session back to the event loop without a "
+        f"connection: {held}"
+    )
+    assert all(
+        out == baseline for what, out in held if what != "back on the event loop"
+    ), (
+        f"the request session still held a pooled connection at: "
+        f"{[moment for moment in held if moment[1] and moment[0] != 'back on the event loop']}"
+    )
+
+
+def test_erasure_of_an_old_local_cv_path(client, db, monkeypatch, caplog):
+    """A person whose profile still points at a local file from before the
+    move to Supabase Storage — a key that starts with '/'. It is never a
+    bucket key: nothing is stored under it, so there is nothing for
+    storage to delete. The erasure answers 200 without asking the bucket,
+    with one warning that names no key; the users row is the tombstone and
+    nothing is remembered.
+
+    At d808505 the key was split into an empty bucket name and a path, the
+    service's answer to that is not 'object does not exist', and delete()
+    raised: 500 on every try, the login gone and the users row still
+    live."""
+    import logging
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+
+    local_path = "/app/uploads/cv.pdf"
+    person = _seated(db, local_path)
+    erased = client.delete(_DELETE, headers=person[1])
+
+    assert erased.status_code == 200, erased.text
+    assert bucket.delete_requests == [], (
+        "a local path was sent to storage as if it named an object"
+    )
+    assert _is_tombstone(db, person[0]), "the users row is not the tombstone"
+    assert not any(_rows_left(db, person[0]).values()), (
+        f"rows of an erased person are left: {_rows_left(db, person[0])}"
+    )
+    assert _remembered(db, person[0]) == set()
+    assert client.get("/api/v1/profile/me", headers=person[1]).status_code == 401
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and record.name == "app.services.storage"
+    ]
+    assert any("delete skipped" in text for text in warnings), (
+        f"the skipped key must be reported by a warning: {warnings}"
+    )
+    assert all(local_path not in text for text in warnings), (
+        f"a warning names the local path: {warnings}"
+    )
+
+
+def test_key_in_a_missing_bucket_stays_an_error(client, db, monkeypatch):
+    """Only a local path is skipped. A key whose bucket storage does not
+    know answers 'Bucket not found', and that is still an error — a
+    missing bucket must never read as 'nothing to delete'. The erasure
+    answers 500, the users row stays active and the key stays remembered
+    on every try, until storage can answer for it; then the retry ends in
+    200 with nothing remembered."""
+    from app.models import User
+
+    bucket = FakeBucket(delay=0.2)
+    _fake_bucket_storage(monkeypatch, bucket)
+
+    foreign_bucket = f"archive-{uuid.uuid4().hex[:6]}"
+    key = f"{foreign_bucket}/{uuid.uuid4().hex}.pdf"
+    person = _seated(db, key)
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="surviving storage keys"):
+            client.delete(_DELETE, headers=person[1])
+        db.expire_all()
+        row = db.get(User, person[0])
+        assert row.is_active is True and not row.email.startswith("erased-"), (
+            "a failed file deletion must leave the person able to retry"
+        )
+        assert _remembered(db, person[0]) == {key}, (
+            "the key was forgotten while its file may still be stored"
+        )
+    assert bucket.delete_requests == [key, key], (
+        "each try must ask storage about the key"
+    )
+
+    # Storage knows the bucket again, and the object was purged there.
+    bucket.buckets.add(foreign_bucket)
+    done = client.delete(_DELETE, headers=person[1])
+    assert done.status_code == 200, done.text
+    assert _is_tombstone(db, person[0])
+    assert _remembered(db, person[0]) == set()

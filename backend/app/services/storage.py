@@ -145,6 +145,8 @@ class SupabaseStorage:
                 (404, or 400 in Supabase's older form, with the
                 NoSuchKey / 'Object not found' body): nothing to delete,
                 which for erasure is the same success as deleting it.
+                Also a key that is a local path (it starts with '/'):
+                nothing is stored under it.
         raise — anything else: 500/403/429, a missing bucket, a body
                 that is not the absent-object one, a connection error.
                 Every one of these used to come back as False, which
@@ -156,6 +158,10 @@ class SupabaseStorage:
         """
         # DELETE /storage/v1/object/{bucket}/{path} (supabase.com/docs/
         # reference/api/storage-delete — the official removal endpoint)
+        if key.startswith("/"):
+            # A local path from before Supabase Storage is never a bucket key.
+            logger.warning("Supabase Storage delete skipped: the key is a local path")
+            return False
         bucket, _, object_path = key.partition("/")
         url = f"{settings.SUPABASE_URL.rstrip('/')}/storage/v1/object/{bucket}/{object_path}"
         with httpx.Client(timeout=httpx.Timeout(10, read=30)) as client:

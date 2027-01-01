@@ -355,6 +355,7 @@ def _retire_replaced_cv(db: Session, user_id, replaced_path: str) -> None:
     deletion still finds and deletes that file instead of leaving it
     stored for good with nothing pointing at it.
     """
+    from app.core.database import release_transaction
     from app.models import ApplicationDraft
     from app.services.storage import get_storage
 
@@ -374,6 +375,9 @@ def _retire_replaced_cv(db: Session, user_id, replaced_path: str) -> None:
             replaced_path,
         )
         return
+    # No pooled connection through the storage call: one that fails opens a
+    # second session on the same pool (5 + 10) to remember the key.
+    release_transaction(db)
     try:
         if get_storage().delete(replaced_path):
             logger.info("Deleted replaced CV object %s (user=%s)", replaced_path, user_id)
@@ -384,6 +388,10 @@ def _retire_replaced_cv(db: Session, user_id, replaced_path: str) -> None:
             replaced_path, user_id, e,
         )
         _remember_failed_cv_deletion(user_id, replaced_path, e)
+    finally:
+        # ...and back on this worker thread: the route reads the session on
+        # the event loop, where a checkout waits with the whole API behind it.
+        db.connection()
 
 
 def _remember_failed_cv_deletion(user_id, storage_path: str, cause: Exception) -> None:

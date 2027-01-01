@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_authenticated_user
-from app.core.database import SessionLocal, get_db
+from app.core.database import SessionLocal, get_db, release_transaction
 from app.models import (
     AIUsage,
     Application,
@@ -170,6 +170,10 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
     # service session's write would deadlock against it on SQLite.
     from app.services.file_deletions import remember_pending_deletions
 
+    # The remembering opens a second session on the pool (5 + 10) while the
+    # reads above leave the request session holding a connection: fifteen
+    # erasures at once each held one, waited 30 s for another, and answered 500.
+    release_transaction(db)
     remember_pending_deletions(uid, cv_paths)
 
     # DELETE ORDER MATTERS (P0-2, live-confirmed): applications reference
