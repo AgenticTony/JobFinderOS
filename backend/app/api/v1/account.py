@@ -48,6 +48,11 @@ async def delete_account(
     kept), then the single local fact that exists (the waitlist row:
     left_at set, never deleted, so nobody behind shifts). After that
     their still-valid token meets 401 everywhere, this route included.
+    The self-race is closed under the ADMISSION lock: if the person's
+    other request wins a seat inside this route's identity-erase window,
+    the local half notices (see _leave_waitlist) and runs the
+    seat-holder's erasure over the account that appeared — a 200
+    'erased' never leaves a live users row behind.
 
     ORDER (review round 2, 2026-09-08 — the retry path is the design
     constraint): the Supabase identity dies FIRST (email + password hash
@@ -65,7 +70,6 @@ async def delete_account(
     silent one.
     """
     uid = user.id
-    user_email = user.email if isinstance(user, User) else None
 
     from app.services import supabase_admin
 
@@ -78,8 +82,18 @@ async def delete_account(
 
     try:
         if isinstance(user, WaitingPerson):
-            return _leave_waitlist(uid)
-        _erase_local_rows(db, user, uid, user_email)
+            upgraded = _leave_waitlist(db, uid)
+            if upgraded is None:
+                return {
+                    "status": "erased",
+                    "detail": "Your waiting-list entry and all personal data "
+                    "have been deleted.",
+                }
+            # Admitted mid-erasure (the self-race): they HAVE an account
+            # now, and the identity above is already gone — erase it like
+            # any seat holder's.
+            user = upgraded
+        _erase_local_rows(db, user, uid, user.email)
     except Exception:
         # The identity is gone; the local half did not complete. The
         # user CAN still retry (row not yet tombstoned) — but if they
@@ -305,7 +319,7 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
     )
 
 
-def _leave_waitlist(uid) -> dict:
+def _leave_waitlist(db: Session, uid) -> "User | None":
     """The waiting person's local half of erasure (launch-plan.md §0.3).
 
     No personal rows exist yet — no users row, no Profile, no CV — so the
@@ -318,15 +332,34 @@ def _leave_waitlist(uid) -> dict:
     behind still move up one because position counts only rows ahead with
     left_at NULL.
 
-    Runs on the SERVICE session: signup_waitlist is a locked service
-    table (no grant, no policy), so no request session can write it.
+    The check and the tombstone run on the SERVICE session
+    (signup_waitlist is a locked service table — no grant, no policy, so
+    no request session can write it) UNDER the admission lock, the same
+    single door every first sign-in goes through. That closes the
+    self-race: either this tombstone commits first and the concurrent
+    first sign-in re-reads left_at under the lock and 401s, or the sign-in
+    commits first and THIS sees the users row it created — in which case
+    the person was admitted while their erasure was in flight, and the
+    User is returned for the caller to run the seat-holder's erasure over
+    (the identity is already gone; leaving that row live would survive a
+    200 'erased' with the person's real email in it).
+
     Idempotent — a row with left_at already set is left as-is.
     """
     from app.core.timeutil import utc_now
     from app.models import SignupWaitlist
+    from app.services.signup_gate import take_admission_lock
 
     svc = SessionLocal()
     try:
+        take_admission_lock(svc)
+        if svc.get(User, uid) is not None:
+            # Admitted mid-erasure: release the lock (the cascade the
+            # caller is about to run needs no admission lock — the row
+            # exists and stays) and hand the seat-holder's path the
+            # account, re-fetched on the caller's request session.
+            svc.rollback()
+            return db.get(User, uid)
         row = (
             svc.query(SignupWaitlist)
             .filter(
@@ -337,14 +370,12 @@ def _leave_waitlist(uid) -> dict:
         )
         if row is not None:
             row.left_at = utc_now()
-            svc.commit()
+            svc.commit()  # durable tombstone; releases the lock
+        else:
+            svc.rollback()  # nothing to write — just release the lock
+        return None
     finally:
         svc.close()
-    return {
-        "status": "erased",
-        "detail": "Your waiting-list entry and all personal data have been "
-        "deleted.",
-    }
 
 
 @router.get("/account/export")

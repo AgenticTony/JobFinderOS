@@ -325,16 +325,6 @@ def get_authenticated_user_or_waiting(
         return WaitingPerson(exc.uid)
 
 
-def _ensure_profile(user: User, db: Session) -> None:
-    """Retained for callers outside the sign-in path (none today — the
-    gate owns first sight). Same contract as before: the Profile row,
-    inside the caller's savepoint."""
-    from app.models import Profile as ProfileModel
-
-    if not db.query(ProfileModel).filter(ProfileModel.user_id == user.id).first():
-        db.add(ProfileModel(user_id=user.id, is_active=1))
-
-
 # current_active_user is imported across the API layer (deps.py); keep
 # the name as an alias so the swap is one import, not twelve.
 current_active_user = get_authenticated_user

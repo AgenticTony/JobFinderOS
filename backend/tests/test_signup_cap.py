@@ -12,7 +12,9 @@ One contract test per acceptance item, node ids exactly
   AC-3  The cap holds under simultaneous requests (the admission lock).
   AC-4  The database itself gives no way round the cap (service-session
         sign-in, RLS lists, revoked INSERT/UPDATE on users).
-  AC-5  A waiting person can delete their account (left_at tombstone).
+  AC-5  A waiting person can delete their account (left_at tombstone),
+        including the self-race: an admission that lands inside the
+        erasure's identity-delete window is erased too.
 """
 
 import threading
@@ -527,14 +529,27 @@ def test_ac_4(client, db):
             )
             session.commit()
 
-    # signup_waitlist: a request session reads 0 rows (SELECT is granted
-    # schema-wide but RLS has no policy — deny-all) and cannot write at all.
+    # signup_waitlist: a request session reads 0 rows even though a row
+    # EXISTS — seeded on the service session, the honest path (SELECT is
+    # granted schema-wide but RLS has no policy: deny-all; an empty table
+    # could not tell deny-all from a fail-open policy) — and cannot
+    # write at all.
+    from app.models import SignupWaitlist
+
+    db.add(SignupWaitlist(supabase_uid=uuid.uuid4()))
+    db.commit()
     with RequestSessionLocal() as session:
         session.info["rls_sub"] = existing_uid
         assert (
             session.execute(text("SELECT count(*) FROM signup_waitlist")).scalar()
             == 0
         ), "the queue must be invisible to request sessions"
+        # One transaction per probe: on Postgres a permission denial
+        # aborts the session's transaction, so without the rollback the
+        # NEXT probe would fail with InFailedSqlTransaction ("current
+        # transaction is aborted") instead of reporting its own
+        # permission denied — and prove nothing about grants.
+        session.rollback()
         for stmt in (
             "INSERT INTO signup_waitlist (supabase_uid, joined_at) "
             "VALUES (:u, CURRENT_TIMESTAMP)",
@@ -546,6 +561,7 @@ def test_ac_4(client, db):
                     text(stmt), {"u": new_uid} if ":u" in stmt else {}
                 )
                 session.commit()
+            session.rollback()
 
 
 def _bearer(uid: uuid.UUID, email: str) -> dict:
@@ -635,3 +651,85 @@ def test_ac_5(client, db, monkeypatch):
     assert holder.email.startswith("erased-") and holder.display_name is None
     r = _hit(client, holder_uid, holder_email)
     assert r.status_code == 401
+
+
+def test_ac_5_race_admission_during_erasure(client, db, monkeypatch):
+    """AC-5's self-race: the person fires DELETE /api/v1/account/delete
+    and, while the route is still inside its Supabase identity-erase
+    call, a seat opens and their OTHER signed-in request arrives and
+    completes.
+
+    At that moment the other request is legitimately served — the seat
+    is free and nobody is ahead of them — but the erasure that is about
+    to answer 'erased' must not leave the account that just appeared
+    alive: the route's local half has to run the seat-holder's erasure
+    over it too (tombstone, real email redacted), not just look for a
+    waitlist row that no longer exists. Otherwise personal data (a live
+    users row carrying the real email address) survives a completed
+    GDPR erasure, a seat is consumed forever by an account nobody can
+    ever sign into, and the still-valid token keeps full service for
+    up to an hour after 'erased'.
+
+    Orchestration: the other request runs INSIDE the (stubbed)
+    identity-erase call, on a plain TestClient — not the module's
+    lifespan client, whose single portal this route is blocking, but
+    one that spins a fresh event loop per request, i.e. exactly a
+    second browser tab while the first is mid-flight."""
+    from fastapi.testclient import TestClient
+
+    from app.main import app as _app
+    from app.services import supabase_admin
+    from tests.auth_helpers import mint_token
+
+    seats = _seats(db)
+    _set_cap(monkeypatch, seats)  # full: the person joins the queue
+    w = (uuid.uuid4(), _unique_email("race-erase"))
+    r = _hit(client, *w)
+    assert r.status_code == 403 and r.json()["position"] == 1
+
+    mid_flight = {}
+
+    def _delete_user_while_a_seat_opens(uid: str) -> bool:
+        # The identity erase is "in flight" while a seat opens and the
+        # person's other request completes — deterministic: this stub
+        # only returns once that request is fully served.
+        _set_cap(monkeypatch, seats + 1)
+        other = TestClient(_app)  # fresh portal per request — see docstring
+        try:
+            mid_flight["resp"] = other.get(
+                "/api/v1/profile/me",
+                headers={"Authorization": f"Bearer {mint_token(*w)}"},
+            )
+        finally:
+            other.close()
+        return True
+
+    monkeypatch.setattr(supabase_admin, "delete_user", _delete_user_while_a_seat_opens)
+    r = client.delete("/api/v1/account/delete", headers=_bearer(*w))
+    assert r.status_code == 200 and r.json()["status"] == "erased", r.text
+
+    # The concurrent request completed inside the erase call and was
+    # served as a first sign-in (the seat was genuinely theirs at that
+    # moment — the race is not that they were served, but what the
+    # erasure does about it).
+    assert mid_flight["resp"].status_code == 200, mid_flight["resp"].text[:200]
+
+    # The erasure completed over the account that appeared: tombstoned,
+    # real email redacted, its Profile row gone — no live row survives
+    # a 200 'erased'.
+    holder = db.get(User, w[0])
+    assert holder is not None and not holder.is_active, (
+        "a users row admitted mid-erasure must end tombstoned, not live "
+        "with the person's real email"
+    )
+    assert holder.email.startswith("erased-") and holder.display_name is None
+    assert (
+        db.query(Profile).filter(Profile.user_id == w[0]).count() == 0
+    ), "the mid-erasure admission's Profile row dies with the account"
+
+    # And the still-valid token meets 401 everywhere afterwards.
+    r = _hit(client, *w)
+    assert r.status_code == 401, (
+        f"post-erasure request answered {r.status_code}: the ghost row "
+        "would keep serving a deleted identity"
+    )

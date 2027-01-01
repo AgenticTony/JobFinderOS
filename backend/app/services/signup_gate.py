@@ -21,6 +21,9 @@ named system_locks row ("INSERT ... ON CONFLICT DO NOTHING" to make the
 row exist, then an UPDATE that pins the row lock until COMMIT), which
 serializes concurrent first requests on both SQLite (the write lock
 serializes writers) and Postgres (the row lock queues the UPDATEs).
+One other write queues behind the same lock: the waitlist tombstone a
+waiting person's erasure sets (app.api.v1.account), so an admission can
+never slip between that erasure's identity delete and its tombstone.
 People who already hold a seat never reach this module: their request
 answers from the users row alone (app.users checks before calling).
 
@@ -34,7 +37,7 @@ import uuid
 
 from fastapi import HTTPException, status
 from sqlalchemy import text as sa_text
-from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -134,7 +137,7 @@ def first_signin(svc: Session, user_id: uuid.UUID, email: str, request) -> User:
         return _create_account(svc, user_id, email, request)
 
     # --- the capped critical section: one transaction, one at a time ---
-    _take_admission_lock(svc)
+    take_admission_lock(svc)
 
     # Re-read under the lock — the pre-lock view may be stale by a
     # concurrent request of this same person. The users row first: a
@@ -146,6 +149,20 @@ def first_signin(svc: Session, user_id: uuid.UUID, email: str, request) -> User:
         svc.rollback()  # release the lock; nothing to write
         return seated
     row = _waitlist_row(svc, user_id)
+    if row is not None and row.left_at is not None:
+        # The tombstone landed between the pre-lock check and this lock:
+        # the person deleted their account while waiting, and their
+        # erasure's local half (account._leave_waitlist) committed
+        # before we got in. Same answer as the pre-lock check, and the
+        # admission lock is what makes the two agree — without it this
+        # request would admit a person whose erasure is about to answer
+        # (or has just answered) 200 'erased'.
+        svc.rollback()  # release the lock; nothing to write
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     seats = (
         svc.query(User).filter(User.is_active.is_(True)).count()
@@ -195,9 +212,10 @@ def _waitlist_row(svc: Session, user_id: uuid.UUID) -> SignupWaitlist | None:
     )
 
 
-def _take_admission_lock(svc: Session) -> None:
+def take_admission_lock(svc: Session) -> None:
     """Serialize admissions: write the named system_locks row and hold
-    its row lock until this transaction commits.
+    its row lock until this transaction commits (rollback releases it
+    too — nothing was written).
 
     Portable single-row pin — the same idea the hunt claim uses, minus
     the TTL (the lock's lifetime IS the transaction's). The INSERT makes
@@ -206,7 +224,14 @@ def _take_admission_lock(svc: Session) -> None:
     Postgres, and on SQLite the write lock serializes writers outright.
     Both statements run inside the caller's transaction, so the seat
     count, the queue read and the users/waitlist write all happen while
-    the lock is held."""
+    the lock is held.
+
+    Public because ONE other writer must queue behind admissions: the
+    waitlist tombstone a waiting person's GDPR erasure sets
+    (app.api.v1.account._leave_waitlist). Without that side taking the
+    same lock, a first sign-in could slip in between the erasure's
+    identity delete and its tombstone write and admit a person whose
+    erasure is about to answer 200 'erased'."""
     svc.execute(
         sa_text(
             "INSERT INTO system_locks (name, locked_until, owner_token, "
@@ -228,12 +253,15 @@ def _create_account(svc: Session, user_id: uuid.UUID, email: str, request) -> Us
     """The admitted half of first sight: mirror row + Profile row, in a
     savepoint (the mirror-race guard), plus the post-commit drip.
 
-    Same structure the request-path version had: flush inside the
-    savepoint pins INSERT order before the Profile (Postgres enforces
-    the FK), a duplicate PK loses gracefully to the winner's row with NO
+    Same shape the request-path version had: flush inside the savepoint
+    pins INSERT order before the Profile (Postgres enforces the FK), a
+    duplicate PK loses gracefully to the winner's row with NO
     side-effects, and the drip fires only for the request that actually
     created the row. Admission also clears any waitlist row the person
-    held — they have a seat now."""
+    held — they have a seat now. (The request-path version also kept a
+    42501-refusal branch for RLS; it died with the move to the service
+    session — the table owner bypasses RLS and cannot be refused a
+    grant it holds.)"""
     user = User(
         id=user_id,
         email=email,
@@ -261,27 +289,6 @@ def _create_account(svc: Session, user_id: uuid.UUID, email: str, request) -> Us
             )
         logger.info(
             "Mirror race lost for %s — adopting the winner's row", user_id
-        )
-        return winner
-    except DBAPIError as exc:
-        # Belt kept from the request-path version: an RLS-style refusal
-        # (SQLSTATE 42501) loses to an adoptable row; anything else is
-        # the honest 5xx.
-        if getattr(getattr(exc, "orig", None), "sqlstate", None) != "42501":
-            raise
-        svc.rollback()
-        winner = svc.get(User, user_id)
-        if winner is None:
-            logger.info(
-                "Mirror insert refused for %s — no adoptable row", user_id
-            )
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid authentication token",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        logger.info(
-            "Mirror race lost for %s (refusal) — adopting", user_id
         )
         return winner
     else:
