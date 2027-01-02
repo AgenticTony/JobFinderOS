@@ -495,6 +495,19 @@ def _snapshot_cv(draft: ApplicationDraft, profile: Profile) -> None:
     ).hexdigest()
 
 
+def _remember_left_cv(db: Session, draft: ApplicationDraft, profile: Profile) -> None:
+    """The draft is about to stop pointing at a kept CV: remember its key
+    first, so the account deletion still finds the file (the file itself
+    stays). Runs before any write is staged; a failure stops the move."""
+    from app.core.database import release_transaction
+    from app.services.file_deletions import remember_pending_deletion
+
+    left = draft.cv_file_path
+    if left and left != profile.cv_file_path:
+        release_transaction(db)
+        remember_pending_deletion(draft.user_id, left)
+
+
 def _open_draft_row(db: Session, job: JobPosting, existing, *, profile: Profile,
                     user_id, status: str) -> ApplicationDraft:
     """Create (or reset, for a regeneration) the draft row and commit it."""
@@ -508,6 +521,7 @@ def _open_draft_row(db: Session, job: JobPosting, existing, *, profile: Profile,
     draft = existing or ApplicationDraft(
         user_id=user_id, job_id=job.id, match_id=match.id if match else None
     )
+    _remember_left_cv(db, draft, profile)
     draft.status = status
     draft.error = None
     # Review fix R6 (2026-09-15): a regeneration REPLACES the text, so

@@ -84,6 +84,7 @@ def run_tailor(db: Session, job: AIJob) -> Outcome:
     release_transaction(db)
     # The package is built against the CV on file NOW — snapshot it in the
     # result transaction (P1-5b), not at enqueue time.
+    draft_service._remember_left_cv(db, draft, profile)
     draft_service._snapshot_cv(draft, profile)
     draft_service._tailor_into(db, draft, posting, profile)
     # A guard block is a completed job (its verdict is the result); the

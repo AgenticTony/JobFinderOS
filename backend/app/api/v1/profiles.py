@@ -86,7 +86,7 @@ async def upload_cv(
         db.expire_all()
     else:
         logger.warning("GLM_API_KEY not set — profile stored with CV text only; AI matching disabled")
-    extraction = ai_queue.extraction_view(db, profile)
+    extraction = await run_in_threadpool(ai_queue.extraction_view, db, profile)
     if extraction is not None and extraction["status"] in ("queued", "running"):
         response.status_code = 202
     return ProfileResponse.from_orm_profile(profile, extraction=extraction)
@@ -100,8 +100,11 @@ async def get_my_profile(
     profile = get_active_profile(db, user_id=user.id)
     if not profile:
         raise HTTPException(status_code=404, detail="No profile yet — upload a CV first")
+    from app.core.database import release_transaction
+    release_transaction(db)  # no connection held while it waits for a worker thread
     return ProfileResponse.from_orm_profile(
-        profile, extraction=ai_queue.extraction_view(db, profile))
+        profile, extraction=await run_in_threadpool(ai_queue.extraction_view, db, profile)
+    )
 
 
 @router.put("/me", response_model=ProfileResponse)

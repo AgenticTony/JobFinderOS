@@ -37,6 +37,7 @@ from sqlalchemy import Integer, String, Uuid
 
 from app.core.database import SessionLocal, engine
 from app.main import app
+from tests.fakes.fake_ai import FakeAI, fake_service
 
 BUCKET = "cvs"
 
@@ -812,6 +813,8 @@ _BURST_LIMIT_SECONDS = 20
 
 def _tally(out) -> str:
     """What a burst answered — the assertion message of the burst tests."""
+    if not out:
+        return "no call answered"
     codes = Counter(str(code) for code, _, _ in out)
     raised = [body for code, body, _ in out if code == "EXC"][:2]
     slowest = max(seconds for _, _, seconds in out)
@@ -857,15 +860,23 @@ def _burst(client, calls, limit=_BURST_LIMIT_SECONDS):
     for t in threads:
         t.join(max(0.0, deadline - time.monotonic()))
     answered = [answer for answer in out if answer is not None]
-    assert len(answered) == len(calls), (
-        f"a call never answered — hung; the calls that did: {_tally(answered)}"
-    )
+    if len(answered) != len(calls):
+        _say_stalled(f"a call never answered — hung; the calls that did: {_tally(answered)}")
     stalled = [call[1] for call, answer in zip(calls, out) if answer[2] > limit]
-    assert not stalled, (
-        f"{len(stalled)} of {len(calls)} calls took longer than {limit} s — "
-        f"stalled, not slow; the burst answered: {_tally(out)}"
-    )
+    if stalled:
+        _say_stalled(
+            f"{len(stalled)} of {len(calls)} calls took longer than {limit} s — "
+            f"stalled, not slow; the burst answered: {_tally(out)}"
+        )
     return out
+
+
+def _say_stalled(message: str) -> None:
+    """A stalled burst can keep the test client's event loop for minutes,
+    and with it every request after — long enough for this failure never
+    to reach the report. So it is said here first, then raised."""
+    print(f"\nSTALL: {message}", flush=True)
+    raise AssertionError(message)
 
 
 def _seated(db, cv_key=None):
@@ -979,7 +990,10 @@ def _is_tombstone(db, uid) -> bool:
 
 
 def test_twenty_deletions_at_once(client, db, monkeypatch):
-    """Twenty people delete their accounts at the same moment, each with
+    """Mode: AI off (no key) — an erasure queues nothing, so only the
+    connection pool is in play.
+
+    Twenty people delete their accounts at the same moment, each with
     two files stored (the profile's CV and an open draft's snapshot of an
     earlier one). The identity delete takes half a second and each storage
     delete a fifth, as the real services do. Every DELETE answers 200
@@ -1020,7 +1034,11 @@ def test_twenty_deletions_at_once(client, db, monkeypatch):
 
 
 def test_fifteen_reuploads_at_once_while_storage_refuses(client, db, monkeypatch):
-    """Fifteen people replace their CV at the same moment while storage
+    """Mode: AI off (no key) — an upload stores the CV and queues nothing.
+    With AI on the upload also builds a queue view: that is
+    test_thirty_reuploads_at_once_with_ai_on_while_storage_refuses.
+
+    Fifteen people replace their CV at the same moment while storage
     answers 500 to every delete (a fifth of a second later), with fifteen
     other people opening their profile in the same burst. Every upload
     succeeds well inside the time limit with the new CV stored, every OLD
@@ -1070,7 +1088,9 @@ def test_fifteen_reuploads_at_once_while_storage_refuses(client, db, monkeypatch
 
 
 def test_deletions_uploads_and_page_loads_in_one_burst(client, db, monkeypatch):
-    """One burst, three kinds of request: sixteen erasures (identity delete
+    """Mode: AI off (no key) — nothing is queued.
+
+    One burst, three kinds of request: sixteen erasures (identity delete
     0.3 s, storage 0.2 s), sixteen CV replacements whose replaced file
     storage refuses to delete, and fifteen other people simply opening
     their profile — sixteen each, so either half of the fault alone fills
@@ -1116,82 +1136,141 @@ def test_deletions_uploads_and_page_loads_in_one_burst(client, db, monkeypatch):
 
 
 def test_no_pooled_connection_is_held_while_a_second_session_opens(
-    client, db, monkeypatch
+    client, db, monkeypatch, ai_queued
 ):
-    """The mechanism, without a burst. A service session and a storage
-    call are the two places this work waits on something outside the
-    request: the first needs a second pooled connection, the second can
-    wait 30 s (the read timeout). At neither may the request session still
-    be holding its own connection.
+    """Mode: AI off for the erasure and the refused replacement, then AI
+    on with the drainer in its own thread for the upload, the profile
+    page load and the regenerated draft.
+
+    The mechanism, without a burst. A service session, a storage call and
+    a queue view are the places this work waits on something outside the
+    request: the service session and the queue view need a second pooled
+    connection, the storage call can wait 30 s (the read timeout). At
+    none of them may the request session still be holding its own
+    connection, and none of them may run on the event loop, where a
+    checkout waits with the whole API behind it.
 
     A CV replacement is the exception to 'just release it': its route is
-    async and reads the session again ON THE EVENT LOOP, where a checkout
-    waits with the whole API behind it — requests parked between their
-    auth and their handler keep their connections, and nothing moves until
-    the pool timeout. So the connection has to be back before the upload's
-    worker thread ends. Measured where it matters, inside the stand-ins:
-    on an erasure, then on a replacement whose old file storage refuses to
-    delete."""
+    async and builds the answer from the profile ON THE EVENT LOOP, and
+    an expired attribute there would check a connection out — requests
+    parked between their auth and their handler keep their connections,
+    and nothing moves until the pool timeout. So the connection has to be
+    back before the upload's worker thread ends. Measured where it
+    matters, inside the stand-ins."""
+    from sqlalchemy import event
+
     from app.api.v1 import profiles
-    from app.services import cv_service, file_deletions
+    from app.schemas.profile import ProfileResponse
+    from app.services import ai_queue, cv_service, file_deletions
 
     bucket = FakeBucket()
     _fake_bucket_storage(monkeypatch, bucket)
     _plain_pdf(monkeypatch)
 
-    held = []  # (what is about to happen, connections the pool has out)
+    held = []  # (what is about to happen, connections the pool has out, thread)
+    taken_out = []  # the thread of every pool checkout while a request is measured
+    on_the_loop = set()  # the event loop's thread, seen where a route is back on it
 
     def service_session_probe():
-        held.append(("service session", engine.pool.checkedout()))
+        held.append(("service session", engine.pool.checkedout(), threading.get_ident()))
+        return SessionLocal()
+
+    def queue_session():
+        held.append(("queue view", engine.pool.checkedout(), threading.get_ident()))
         return SessionLocal()
 
     real_handler = bucket.handler
 
     def handler(request):
         if request.method == "DELETE" and "/storage/v1/object/" in str(request.url):
-            held.append(("storage call", engine.pool.checkedout()))
+            held.append(("storage call", engine.pool.checkedout(), threading.get_ident()))
         return real_handler(request)
 
     real_upload = cv_service.create_or_replace_profile_from_cv
 
     def upload(*args, **kwargs):
         profile = real_upload(*args, **kwargs)
-        held.append(("back on the event loop", engine.pool.checkedout()))
+        held.append(
+            ("back on the event loop", engine.pool.checkedout(), threading.get_ident())
+        )
         return profile
+
+    real_response = ProfileResponse.from_orm_profile
+
+    def response(cls, profile, extraction=None):
+        on_the_loop.add(threading.get_ident())  # an async route is on the event loop here
+        return real_response(profile, extraction=extraction)
+
+    def checkout(dbapi_conn, record, proxy):
+        taken_out.append(threading.get_ident())
 
     monkeypatch.setattr(file_deletions, "SessionLocal", service_session_probe)
     monkeypatch.setattr(bucket, "handler", handler)
     monkeypatch.setattr(profiles, "create_or_replace_profile_from_cv", upload)
+    monkeypatch.setattr(ProfileResponse, "from_orm_profile", classmethod(response))
     _mount(monkeypatch, bucket.handler)
 
     erasing = _seated(db, _stored(bucket))
     replacing = _seated(db, _stored(bucket))
+    job_id = _approved_job(db, replacing[0])
     # Counted from here: whatever the rest of the suite has out stays out,
     # and this request's own connection is one more.
     baseline = engine.pool.checkedout()
+    event.listen(engine, "checkout", checkout)
+    try:
+        assert client.delete(_DELETE, headers=erasing[1]).status_code == 200
 
-    assert client.delete(_DELETE, headers=erasing[1]).status_code == 200
+        bucket.broken = True
+        assert client.post(
+            _UPLOAD, headers=replacing[1], **_reupload(replacing)[3]
+        ).status_code == 200
 
-    bucket.broken = True
+        # AI on: the upload queues its extraction and builds a queue view,
+        # and so does the profile page load after it.
+        bucket.broken = False
+        _ai_on(monkeypatch, tailor=True)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(ai_queue, "_session_factory", lambda: queue_session)
+            assert client.post(
+                _UPLOAD, headers=replacing[1], **_reupload(replacing)[3]
+            ).status_code == 202
+            assert client.get(_ME, headers=replacing[1]).status_code == 200
+    finally:
+        event.remove(engine, "checkout", checkout)
+
+    # A draft generated again after a re-upload remembers the CV it leaves.
+    assert _prepare(client, replacing, job_id).status_code == 202
+    _drain()
     assert client.post(
-        "/api/v1/profile/upload", headers=replacing[1], **_reupload(replacing)[3]
-    ).status_code in (200, 202)
+        _UPLOAD, headers=replacing[1], **_reupload(replacing)[3]
+    ).status_code == 202
+    assert _prepare(client, replacing, job_id, force=True).status_code == 202
+    _drain()
 
-    # Remember, list, forget (the erasure) and remember again (the
-    # replacement): four service sessions, two storage calls.
-    moments = Counter(what for what, _ in held)
-    assert moments["service session"] >= 4 and moments["storage call"] == 2, (
-        f"the probe did not see every moment: {held}"
+    moments = Counter(what for what, _, _ in held)
+    assert moments["queue view"] == 2, f"the probe did not see the queue view: {held}"
+    assert moments["storage call"] == 3, f"the probe did not see every moment: {held}"
+    assert len(on_the_loop) == 1, on_the_loop
+    loop_thread = next(iter(on_the_loop))
+    waiting = [moment for moment in held if moment[0] != "back on the event loop"]
+    assert all(out == baseline for _, out, _ in waiting), (
+        "the request session still held a pooled connection at: "
+        f"{[moment for moment in waiting if moment[1] != baseline]}"
     )
-    assert moments["back on the event loop"] == 1 and held[-1][1] == baseline + 1, (
-        "the upload handed the session back to the event loop without a "
-        f"connection: {held}"
+    assert all(on_thread != loop_thread for _, _, on_thread in held), (
+        f"waited on the event loop: {[moment for moment in held if moment[2] == loop_thread]}"
     )
-    assert all(
-        out == baseline for what, out in held if what != "back on the event loop"
-    ), (
-        f"the request session still held a pooled connection at: "
-        f"{[moment for moment in held if moment[1] and moment[0] != 'back on the event loop']}"
+    assert loop_thread not in taken_out, (
+        "a pooled connection was taken out on the event loop"
+    )
+    handed_back = [moment for moment in held if moment[0] == "back on the event loop"]
+    # One per replacement in this test: each hands the session back WITH a connection.
+    assert len(handed_back) == 3 and all(out == baseline + 1 for _, out, _ in handed_back), (
+        "a replacement handed the session back to the event loop without a "
+        f"connection: {handed_back}"
+    )
+    assert moments["service session"] >= 5, (
+        f"the regenerated draft's remembering was not seen: {held}"
     )
 
 
@@ -1277,3 +1356,534 @@ def test_key_in_a_missing_bucket_stays_an_error(client, db, monkeypatch):
     assert done.status_code == 200, done.text
     assert _is_tombstone(db, person[0])
     assert _remembered(db, person[0]) == set()
+
+
+# --- Review round 2: the configuration production runs
+#
+# Two things the first round did not reach.
+#
+# Production runs with a key set and the drainer in its own thread. An
+# upload then queues the profile extraction and builds a queue view, and
+# that view counts the queue on a SECOND service session — on the event
+# loop, while the request session still held its connection. Thirty
+# uploads at once stalled and most answered 500; with storage refusing,
+# the remembering waited for the same pool and fifteen replaced files
+# were remembered nowhere. Every profile page load builds the same view
+# while an extraction is queued.
+#
+# And a draft generated again after a re-upload moves from the old CV to
+# the new one (_snapshot_cv). The old CV is kept for that draft and for
+# nothing else, so its key is remembered before the move — never inside
+# the row transaction: on SQLite the request session holds the
+# database's write lock from its first write to its commit, and the
+# service session's write would wait on it. A remembering that fails
+# stops the move.
+
+_UPLOAD = "/api/v1/profile/upload"
+_ME = "/api/v1/profile/me"
+
+_CV_A = b"%PDF-1.4 Mira Holm. Operations analyst, Northbound Rail, 2019 to 2024."
+_CV_B = b"%PDF-1.4 Mira Holm. Senior operations analyst, Northbound Rail, 2019 to 2026."
+
+
+@pytest.fixture()
+def ai_queued(monkeypatch):
+    """AI on and the drainer elsewhere — the shape production runs
+    (AI_DRAINER=off here: a test runs the drainer by hand, or not at
+    all). Nothing a test queues may stay queued for a later test to
+    drain."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "AI_DRAINER", "off")
+    _purge_jobs()
+    yield
+    _purge_jobs()
+
+
+def _purge_jobs():
+    """No queued or running job outlives the test that queued it."""
+    from app.models import AIJob
+
+    with SessionLocal() as s:
+        s.query(AIJob).filter(AIJob.status.in_(("queued", "running"))).delete(
+            synchronize_session=False
+        )
+        s.commit()
+
+
+def _ai_on(monkeypatch, *, tailor: bool = False) -> FakeAI:
+    """A key is configured, so an upload queues its extraction. The
+    provider is the house fake (tests/fakes/fake_ai.py); with `tailor`
+    the draft paths answer from it too."""
+    from app.services import cv_service, draft_service
+
+    fake = FakeAI()
+    service = fake_service(fake)
+    monkeypatch.setattr(cv_service, "ai_service_available", lambda: True)
+    monkeypatch.setattr(cv_service, "get_ai_service", lambda: service)
+    if tailor:
+        monkeypatch.setattr(draft_service, "ai_service_available", lambda: True)
+        monkeypatch.setattr(draft_service, "get_ai_service", lambda: service)
+    return fake
+
+
+def _upload_cv(client, person, cv=_CV_A):
+    return client.post(
+        _UPLOAD, headers=person[1],
+        files={"file": (f"cv-{uuid.uuid4().hex[:6]}.pdf", cv, "application/pdf")},
+    )
+
+
+def _queued_jobs(db, uid) -> int:
+    from app.models import AIJob
+
+    db.expire_all()
+    return (
+        db.query(AIJob)
+        .filter(AIJob.user_id == uid, AIJob.status.in_(("queued", "running")))
+        .count()
+    )
+
+
+def _approved_job(db, uid) -> int:
+    """A job this person has approved a match for — Prepare needs one."""
+    from app.models import JobPosting, MatchResult
+
+    job = JobPosting(
+        source="manual",
+        source_id=f"draft-{uuid.uuid4().hex[:12]}",
+        title="Operations analyst",
+        company="Northbound Rail",
+        url=f"https://jobs.test/{uuid.uuid4().hex[:10]}",
+        status="matched",
+        description="Operations analysis: rosters, variance reports, audits.",
+    )
+    db.add(job)
+    db.flush()
+    db.add(MatchResult(
+        user_id=uid, job_id=job.id, score=85, tier="excellent_match",
+        decision="approved",
+    ))
+    db.flush()
+    job_id = job.id  # read before the commit: an expired row would reopen a transaction
+    db.commit()
+    return job_id
+
+
+def _prepare(client, person, job_id, *, force=False):
+    """Prepare the application — or, with `force`, generate it again."""
+    return client.post(
+        f"/api/v1/applications/draft/{job_id}", headers=person[1],
+        params={"force": "true"} if force else None,
+    )
+
+
+def _drain() -> list:
+    """Run every due job now, as the drainer's own thread would."""
+    from app.services.ai_queue import AIDrainer
+
+    return AIDrainer().drain_once()
+
+
+def _draft_state(db, uid, job_id):
+    """(status, CV the draft points at)."""
+    from app.models import ApplicationDraft
+
+    db.expire_all()
+    draft = (
+        db.query(ApplicationDraft)
+        .filter(ApplicationDraft.user_id == uid, ApplicationDraft.job_id == job_id)
+        .one()
+    )
+    return draft.status, draft.cv_file_path
+
+
+def _refused_remembering(uid, storage_key):
+    raise RuntimeError("pending deletions unavailable")
+
+
+def _token_check_takes(monkeypatch, seconds):
+    """Verifying the token is work, not a stub: every request spends this
+    long signed in but not yet at the database, which is what makes a
+    burst of page loads overlap."""
+    from app import users
+
+    verify = users.verify_supabase_token
+    monkeypatch.setattr(
+        users, "verify_supabase_token",
+        lambda token: (time.sleep(seconds), verify(token))[1],
+    )
+
+
+def _erase_cleanly(client, db, bucket, person):
+    uid, headers = person
+    erased = client.delete(_DELETE, headers=headers)
+    assert erased.status_code == 200, erased.text
+    assert bucket.objects == {}, f"erasure left files behind: {sorted(bucket.objects)}"
+    assert _remembered(db, uid) == set()
+    assert _is_tombstone(db, uid)
+
+
+@pytest.mark.parametrize("order", ["ready-then-generate-again", "upload-while-queued"])
+def test_a_draft_generated_again_remembers_the_cv_it_leaves(
+    client, db, monkeypatch, ai_queued, order
+):
+    """Mode: AI on, the drainer run by hand. One person, no load.
+
+    CV A is uploaded, an application is prepared on it, CV B is uploaded:
+    A stays stored because the draft needs it, and nothing is remembered
+    at upload time (AC-3). Then the draft is generated again — after it
+    was ready, or while it was still queued — and moves to B. From then
+    on nothing points at A, so its key is remembered. The account
+    deletion answers 200 and leaves no file of theirs."""
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    _ai_on(monkeypatch, tailor=True)
+    person = _seated(db)
+    uid, _ = person
+    job_id = _approved_job(db, uid)
+
+    assert _upload_cv(client, person, _CV_A).status_code == 202
+    a = _profile_of(db, uid).cv_file_path
+    assert _prepare(client, person, job_id).status_code == 202
+    again = order == "ready-then-generate-again"
+    if again:
+        _drain()
+        assert _draft_state(db, uid, job_id) == ("ready", a)
+
+    assert _upload_cv(client, person, _CV_B).status_code == 202
+    b = _profile_of(db, uid).cv_file_path
+    assert set(bucket.objects) == {a, b}, "the draft must keep A stored"
+    assert _remembered(db, uid) == set(), (
+        "a draft that keeps the replaced file remembers nothing at upload time"
+    )
+
+    if again:
+        assert _prepare(client, person, job_id, force=True).status_code == 202
+    _drain()
+
+    assert _draft_state(db, uid, job_id) == ("ready", b)
+    assert _remembered(db, uid) == {a}, (
+        "nothing points at A any more: its key must be remembered"
+    )
+    _erase_cleanly(client, db, bucket, person)
+
+
+def test_another_open_draft_on_the_same_cv_keeps_it(client, db, monkeypatch, ai_queued):
+    """Mode: AI on, the drainer run by hand. Two applications are prepared
+    on CV A; CV B is uploaded and one of the two drafts is generated
+    again. The other still points at A — remembering a key is
+    bookkeeping and never a deletion, so A stays stored for that draft.
+    The account deletion takes A and B both."""
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    _ai_on(monkeypatch, tailor=True)
+    person = _seated(db)
+    uid, _ = person
+    first, second = _approved_job(db, uid), _approved_job(db, uid)
+
+    assert _upload_cv(client, person, _CV_A).status_code == 202
+    a = _profile_of(db, uid).cv_file_path
+    assert _prepare(client, person, first).status_code == 202
+    assert _prepare(client, person, second).status_code == 202
+    _drain()
+    assert _draft_state(db, uid, first) == ("ready", a)
+    assert _draft_state(db, uid, second) == ("ready", a)
+
+    assert _upload_cv(client, person, _CV_B).status_code == 202
+    b = _profile_of(db, uid).cv_file_path
+    assert _prepare(client, person, first, force=True).status_code == 202
+    _drain()
+
+    assert _draft_state(db, uid, first) == ("ready", b)
+    assert _draft_state(db, uid, second) == ("ready", a)
+    assert set(bucket.objects) == {a, b}
+    assert _remembered(db, uid) == {a}
+    _erase_cleanly(client, db, bucket, person)
+
+
+def test_generating_again_twice_remembers_each_cv_it_leaves(
+    client, db, monkeypatch, ai_queued
+):
+    """Mode: AI on, the drainer run by hand. A draft on CV A is generated
+    again after CV B is uploaded, and again after CV C: each time it
+    leaves a CV nothing else points at. Both A and B are remembered, and
+    the account deletion leaves nothing."""
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    _ai_on(monkeypatch, tailor=True)
+    person = _seated(db)
+    uid, _ = person
+    job_id = _approved_job(db, uid)
+
+    assert _upload_cv(client, person, _CV_A).status_code == 202
+    a = _profile_of(db, uid).cv_file_path
+    assert _prepare(client, person, job_id).status_code == 202
+    _drain()
+    assert _draft_state(db, uid, job_id) == ("ready", a)
+
+    assert _upload_cv(client, person, _CV_B).status_code == 202
+    b = _profile_of(db, uid).cv_file_path
+    assert _prepare(client, person, job_id, force=True).status_code == 202
+    _drain()
+    assert _draft_state(db, uid, job_id) == ("ready", b)
+    assert _remembered(db, uid) == {a}
+
+    assert _upload_cv(client, person).status_code == 202
+    c = _profile_of(db, uid).cv_file_path
+    assert c not in (a, b)
+    assert _prepare(client, person, job_id, force=True).status_code == 202
+    _drain()
+
+    assert _draft_state(db, uid, job_id) == ("ready", c)
+    assert _remembered(db, uid) == {a, b}
+    assert set(bucket.objects) == {a, b, c}
+    _erase_cleanly(client, db, bucket, person)
+
+
+def test_generating_again_on_the_same_cv_remembers_nothing(
+    client, db, monkeypatch, ai_queued
+):
+    """Mode: AI on, the drainer run by hand. An application is generated
+    again and the CV on file has not changed: the draft keeps pointing at
+    it, and nothing is remembered — the profile still knows that key."""
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    _ai_on(monkeypatch, tailor=True)
+    person = _seated(db)
+    uid, _ = person
+    job_id = _approved_job(db, uid)
+
+    assert _upload_cv(client, person, _CV_A).status_code == 202
+    a = _profile_of(db, uid).cv_file_path
+    assert _prepare(client, person, job_id).status_code == 202
+    _drain()
+    assert _prepare(client, person, job_id, force=True).status_code == 202
+    _drain()
+
+    assert _draft_state(db, uid, job_id) == ("ready", a)
+    assert set(bucket.objects) == {a}
+    assert _remembered(db, uid) == set()
+    _erase_cleanly(client, db, bucket, person)
+
+
+@pytest.mark.parametrize("where", ["on-prepare", "in-the-drainer"])
+def test_a_remembering_that_fails_stops_the_move(
+    client, db, monkeypatch, ai_queued, where
+):
+    """Mode: AI on, the drainer run by hand. The bookkeeping cannot be
+    written at the moment the draft would move from A to B. The move does
+    not happen: on Prepare the request fails and the draft is still
+    'ready' on A; in the drainer the job fails and the draft is 'failed',
+    still on A. A stays stored and nothing is remembered. Once the
+    bookkeeping answers, generating again moves the draft and remembers
+    A, and the account deletion leaves nothing."""
+    from app.services import file_deletions
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    _ai_on(monkeypatch, tailor=True)
+    person = _seated(db)
+    uid, _ = person
+    job_id = _approved_job(db, uid)
+
+    assert _upload_cv(client, person, _CV_A).status_code == 202
+    a = _profile_of(db, uid).cv_file_path
+    assert _prepare(client, person, job_id).status_code == 202
+    on_prepare = where == "on-prepare"
+    if on_prepare:
+        _drain()
+    assert _upload_cv(client, person, _CV_B).status_code == 202
+    b = _profile_of(db, uid).cv_file_path
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(file_deletions, "remember_pending_deletion", _refused_remembering)
+        if on_prepare:
+            with pytest.raises(RuntimeError, match="pending deletions unavailable"):
+                _prepare(client, person, job_id, force=True)
+        else:
+            assert "failed" in _drain()
+
+    assert _draft_state(db, uid, job_id) == ("ready" if on_prepare else "failed", a), (
+        "the draft moved off A although its key could not be remembered"
+    )
+    assert set(bucket.objects) == {a, b}
+    assert _remembered(db, uid) == set()
+
+    assert _prepare(client, person, job_id, force=on_prepare).status_code == 202
+    _drain()
+    assert _draft_state(db, uid, job_id) == ("ready", b)
+    assert _remembered(db, uid) == {a}
+    _erase_cleanly(client, db, bucket, person)
+
+
+def test_failed_tailoring_leaves_the_draft_on_its_cv(client, db, monkeypatch, ai_queued):
+    """Mode: AI on, the drainer run by hand. An application is prepared
+    on CV A and CV B is uploaded while the tailoring is still queued;
+    the tailoring itself then fails. The draft fails and still points at
+    A, which stays stored. A is remembered all the same — bookkeeping
+    ahead of a move that did not happen costs nothing. Try again: the
+    draft moves to B, and the account deletion leaves nothing."""
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    fake = _ai_on(monkeypatch, tailor=True)
+    person = _seated(db)
+    uid, _ = person
+    job_id = _approved_job(db, uid)
+
+    assert _upload_cv(client, person, _CV_A).status_code == 202
+    a = _profile_of(db, uid).cv_file_path
+    assert _prepare(client, person, job_id).status_code == 202
+    assert _upload_cv(client, person, _CV_B).status_code == 202
+    b = _profile_of(db, uid).cv_file_path
+
+    answer = fake._answer
+    monkeypatch.setattr(
+        fake, "_answer",
+        lambda kind, prompt: "not a package" if kind == "tailor" else answer(kind, prompt),
+    )
+    assert "failed" in _drain()
+
+    assert _draft_state(db, uid, job_id) == ("failed", a)
+    assert set(bucket.objects) == {a, b}
+    assert _remembered(db, uid) == {a}
+
+    monkeypatch.setattr(fake, "_answer", answer)
+    assert _prepare(client, person, job_id).status_code == 202  # Try again
+    _drain()
+    assert _draft_state(db, uid, job_id) == ("ready", b)
+    assert _remembered(db, uid) == {a}
+    _erase_cleanly(client, db, bucket, person)
+
+
+# The bursts with AI on come last: were one to stall, the requests it
+# leaves waiting hold the test client's event loop for minutes.
+
+def test_thirty_page_loads_at_once_while_an_extraction_is_queued(
+    client, db, monkeypatch, ai_queued
+):
+    """Mode: AI on, the drainer in its own thread. Thirty people whose CV
+    extraction is queued open their profile at the same moment: each page
+    load builds the same queue view an upload does. All answer 200 with
+    the queued state, well inside the time limit."""
+    _fake_bucket_storage(monkeypatch, FakeBucket())
+    _plain_pdf(monkeypatch)
+    _ai_on(monkeypatch)
+    people = [_seated(db) for _ in range(30)]
+    for person in people:
+        assert _upload_cv(client, person).status_code == 202
+
+    out = _burst(client, [_page_load(person) for person in people])
+
+    assert all(code == 200 for code, _, _ in out), _tally(out)
+    assert all(body["extraction"]["status"] == "queued" for _, body, _ in out)
+
+
+def test_thirty_uploads_at_once_with_ai_on(client, db, monkeypatch, ai_queued):
+    """Mode: AI on, the drainer in its own thread, storage fine (a delete
+    takes 0.3 s). Thirty people replace their CV at the same moment.
+    Each upload answers 202 well inside the time limit with its
+    extraction queued; the replaced file is deleted and nothing is
+    remembered."""
+    bucket = FakeBucket(delay=0.3)
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    _ai_on(monkeypatch)
+    people = []
+    old_keys = []
+    for _ in range(30):
+        person = _seated(db, _stored(bucket))
+        people.append(person)
+        old_keys.append(_profile_of(db, person[0]).cv_file_path)
+
+    out = _burst(client, [_reupload(person) for person in people])
+
+    assert all(code == 202 for code, _, _ in out), _tally(out)
+    for (uid, _), old_key in zip(people, old_keys):
+        new_key = _profile_of(db, uid).cv_file_path
+        assert new_key != old_key and new_key in bucket.objects
+        assert old_key not in bucket.objects, "the replaced file is still stored"
+        assert _remembered(db, uid) == set()
+        assert _queued_jobs(db, uid) == 1, "the extraction was not queued"
+
+
+def test_thirty_reuploads_at_once_with_ai_on_while_storage_refuses(
+    client, db, monkeypatch, ai_queued
+):
+    """Mode: AI on, the drainer in its own thread, storage refusing.
+    Thirty people replace their CV at the same moment while every delete
+    answers 500 (0.3 s later), and fifteen other people whose extraction
+    is queued open their profile in the same burst. Every upload answers
+    202 and every page load 200 well inside the time limit, every
+    replaced file is remembered, and every upload has its job queued.
+    Storage answers again: their erasures take every file."""
+    bucket = FakeBucket(delay=0.3)
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    _ai_on(monkeypatch)
+    people = []
+    old_keys = []
+    for _ in range(30):
+        person = _seated(db, _stored(bucket))
+        people.append(person)
+        old_keys.append(_profile_of(db, person[0]).cv_file_path)
+    onlookers = [_seated(db) for _ in range(15)]
+    for onlooker in onlookers:
+        assert _upload_cv(client, onlooker).status_code == 202
+
+    bucket.broken = True
+    out = _burst(
+        client,
+        [_reupload(person) for person in people]
+        + [_page_load(onlooker) for onlooker in onlookers],
+    )
+    uploads, loads = out[:30], out[30:]
+    assert all(code == 202 for code, _, _ in uploads), _tally(uploads)
+    assert all(code == 200 for code, _, _ in loads), _tally(loads)
+    for (uid, _), old_key in zip(people, old_keys):
+        new_key = _profile_of(db, uid).cv_file_path
+        assert new_key != old_key and new_key in bucket.objects
+        assert old_key in bucket.objects, "the outage cost the OLD CV"
+        assert _remembered(db, uid) == {old_key}, (
+            "the replaced file is stored and nothing points at it any more"
+        )
+        assert _queued_jobs(db, uid) == 1, "the extraction was not queued"
+
+    bucket.broken = False
+    erasures = _burst(client, [_erasure(person) for person in people + onlookers])
+    assert all(code == 200 for code, _, _ in erasures), _tally(erasures)
+    assert bucket.objects == {}, f"files are left behind: {sorted(bucket.objects)}"
+    assert all(_remembered(db, person[0]) == set() for person in people)
+
+
+def test_sixty_page_loads_at_once(client, db, monkeypatch, ai_queued):
+    """Mode: AI on, the drainer in its own thread; thirty of the sixty
+    have their extraction queued, so their page load builds a queue view
+    and the others' does not. Signing in takes 20 ms, so the sixty
+    requests overlap. All arrive at the same moment and all answer 200
+    well inside the time limit.
+
+    A page load gives its connection back BEFORE it waits for a worker
+    thread. A request that waits for a thread while it holds a connection
+    can be waiting for one it is helping to hold up: in a large burst
+    nothing moves until the pool times out."""
+    _fake_bucket_storage(monkeypatch, FakeBucket())
+    _plain_pdf(monkeypatch)
+    _ai_on(monkeypatch)
+    _token_check_takes(monkeypatch, 0.02)
+    plain = [_seated(db) for _ in range(30)]
+    queued = [_seated(db) for _ in range(30)]
+    for person in queued:
+        assert _upload_cv(client, person).status_code == 202
+
+    out = _burst(client, [_page_load(person) for person in plain + queued])
+
+    assert all(code == 200 for code, _, _ in out), _tally(out)
+    assert all(body["extraction"] is None for _, body, _ in out[:30])
+    assert all(body["extraction"]["status"] == "queued" for _, body, _ in out[30:])
