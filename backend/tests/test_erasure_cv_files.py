@@ -108,15 +108,17 @@ class FakeBucket:
     (supabase/storage: from() in src/storage/storage.ts, findBucketById in
     src/storage/database/pg.ts). Safe under a burst (one lock, no sleep
     inside). While `broken` is not set, the keys in `refuse` still answer
-    500.
+    500. `post_delay` is how long a store (POST) takes: with a store that
+    answers at once, uploads that should overlap do not.
     """
 
-    def __init__(self, delay: float = 0.0):
+    def __init__(self, delay: float = 0.0, post_delay: float = 0.0):
         self.objects: dict[str, bytes] = {}
         self.broken = False
         self.refuse: set[str] = set()
         self.delete_requests: list[str] = []
         self.delay = delay
+        self.post_delay = post_delay
         self.buckets = {BUCKET}
         self._lock = threading.Lock()
 
@@ -126,6 +128,7 @@ class FakeBucket:
             return httpx.Response(200, json={"ok": True})  # unrelated traffic
         path = url.split("/storage/v1/object/", 1)[1]
         if request.method == "POST":
+            time.sleep(self.post_delay)  # outside the lock: stores overlap
             with self._lock:
                 self.objects[path] = request.content
             return httpx.Response(200, json={"Key": path})
@@ -1269,9 +1272,10 @@ def test_no_pooled_connection_is_held_while_a_second_session_opens(
         "a replacement handed the session back to the event loop without a "
         f"connection: {handed_back}"
     )
-    assert moments["service session"] >= 5, (
-        f"the regenerated draft's remembering was not seen: {held}"
-    )
+    # Erasure 3 (remember, list, forget); the refused replacement 2 (before the
+    # move, again after the failed delete); the AI-on replacement 2 (before
+    # the move, dropped after the delete); the regenerated draft 1.
+    assert moments["service session"] == 8, f"the probe did not see every moment: {held}"
 
 
 def test_erasure_of_an_old_local_cv_path(client, db, monkeypatch, caplog):
@@ -1887,3 +1891,797 @@ def test_sixty_page_loads_at_once(client, db, monkeypatch, ai_queued):
     assert all(code == 200 for code, _, _ in out), _tally(out)
     assert all(body["extraction"] is None for _, body, _ in out[:30])
     assert all(body["extraction"]["status"] == "queued" for _, body, _ in out[30:])
+
+
+# --- Review round 3: two uploads that overlap --------------------------------
+#
+# Two uploads of one person can overlap (two tabs). The profile row is now
+# CLAIMED before it moves, by compare-and-set on the key it held when it
+# was read: an upload that lost re-reads and replaces what the winner put
+# there, and the profile's file, text, name and size always come from one
+# upload. The key the profile moves off is written down BEFORE the move
+# (unless an open draft still uses the file) and dropped only once the
+# file is gone. An upload that lost wrote that key down too, so it takes
+# it off again once the winner has deleted the file. Whatever fails
+# between the store and the profile's commit writes the new file's key
+# down first; from the commit on the profile knows the new file, and a
+# failure after it writes nothing down for it.
+#
+# Said plainly: a hard kill between the store and the profile's commit
+# leaves the new file written down nowhere. Its key exists only once the
+# storage service has answered, so nothing can be written down before
+# the store.
+
+_MOST_TABS = 10
+
+
+def _tab_text(n: int) -> str:
+    return (
+        f"Upload number {n}: operations analyst, Northbound Rail, 2019 to 2024."
+        + "." * n  # its own size, too
+    )
+
+
+def _tab_body(n: int) -> bytes:
+    return b"%PDF-1.4 " + _tab_text(n).encode()
+
+
+def _tab_upload(person, n: int):
+    """Upload number n: its own text, file name and size."""
+    return (
+        "post", _UPLOAD, person[1],
+        {"files": {"file": (f"tab-{n}.pdf", _tab_body(n), "application/pdf")}},
+    )
+
+
+def _files_nobody_knows(db, bucket, uid) -> list:
+    """Stored objects that neither the person's profile, nor a draft, nor
+    a pending deletion names — the bucket holds this person's files only."""
+    from app.models import ApplicationDraft, Profile
+
+    db.expire_all()
+    known = {p for (p,) in db.query(Profile.cv_file_path).filter(Profile.user_id == uid) if p}
+    known |= {
+        p
+        for (p,) in db.query(ApplicationDraft.cv_file_path)
+        .filter(ApplicationDraft.user_id == uid)
+        if p
+    }
+    known |= _remembered(db, uid)
+    return sorted(set(bucket.objects) - known)
+
+
+def _upload_the_profile_holds(db, bucket, uid) -> int:
+    """Which tab's upload the profile holds: the file's content, the
+    text, the name and the size are all that one upload's."""
+    from app.models import Profile
+
+    db.expire_all()
+    profile = db.query(Profile).filter(Profile.user_id == uid).one()
+    matches = [
+        n for n in range(1, _MOST_TABS + 1)
+        if bucket.objects.get(profile.cv_file_path) == _tab_body(n)
+    ]
+    assert len(matches) == 1, "the profile's file is not one tab's upload"
+    n = matches[0]
+    assert profile.cv_text == _tab_text(n)
+    assert profile.cv_file_name == f"tab-{n}.pdf"
+    assert profile.cv_file_size == len(_tab_body(n))
+    return n
+
+
+def _they_all_read_before_any_moves(monkeypatch, parties: int):
+    """Hold every upload of the burst between reading the profile's key
+    and moving it, until all of them have read: every upload sees the
+    same key, every time. Once; later rounds pass straight through. For
+    a burst the pool (5 + 10) can hold at once — every upload still has
+    its sign-in connection at that point."""
+    from app.services import cv_service
+
+    read = getattr(cv_service, "_open_draft_uses", None)
+    if read is None:
+        return  # before the claim existed there is no such place: they overlap on their own
+    armed = [True]
+    gate = threading.Barrier(parties, action=lambda: armed.__setitem__(0, False))
+
+    def after_reading(db, user_id, cv_file_path):
+        if armed[0]:
+            gate.wait(10)
+        return read(db, user_id, cv_file_path)
+
+    monkeypatch.setattr(cv_service, "_open_draft_uses", after_reading)
+
+
+def _they_all_see_no_row(monkeypatch, parties: int):
+    """Hold every upload of the burst between 'no profile row' and its
+    insert, until all of them have looked. Once."""
+    from sqlalchemy.orm import Session
+
+    from app.models import Profile
+
+    armed = [True]
+    gate = threading.Barrier(parties, action=lambda: armed.__setitem__(0, False))
+    add = Session.add
+
+    def adding(self, instance, *args, **kwargs):
+        if armed[0] and isinstance(instance, Profile) and instance.cv_file_path:
+            gate.wait(10)
+        return add(self, instance, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "add", adding)
+
+
+def _seated_without_a_profile_row(db):
+    """A signed-in person who has no profile row at all: the first upload
+    inserts it, and a unique user_id lets only one insert succeed."""
+    from app.models import Profile
+
+    person = _seated(db)
+    db.query(Profile).filter(Profile.user_id == person[0]).delete()
+    db.commit()
+    return person
+
+
+def _one_tab(client, person, n: int = 1):
+    return client.post(_UPLOAD, headers=person[1], **_tab_upload(person, n)[3])
+
+
+@pytest.mark.parametrize("n", [2, 5])
+def test_uploads_at_once_by_one_person(client, db, monkeypatch, n):
+    """Mode: AI off. One person, n tabs, each uploading a different CV at
+    the same moment (a store takes 0.3 s, and every upload reads the
+    profile's key before any of them moves it). Every upload answers
+    200; the profile holds exactly one tab's upload — file, text, name
+    and size from the same one — and that is the only file stored.
+    Nothing is remembered, and the account deletion answers 200 with
+    nothing left."""
+    bucket = FakeBucket(post_delay=0.3)
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db, _stored(bucket))
+    _they_all_read_before_any_moves(monkeypatch, n)
+
+    out = _burst(client, [_tab_upload(person, i) for i in range(1, n + 1)])
+
+    assert all(code == 200 for code, _, _ in out), _tally(out)
+    won = _upload_the_profile_holds(db, bucket, person[0])
+    assert set(bucket.objects) == {_profile_of(db, person[0]).cv_file_path}, (
+        f"files are stored that nothing points at: {sorted(bucket.objects)}"
+    )
+    assert _remembered(db, person[0]) == set()
+    assert not _files_nobody_knows(db, bucket, person[0])
+    assert won in range(1, n + 1)
+    _erase_cleanly(client, db, bucket, person)
+
+
+@pytest.mark.parametrize("n", [2, 5])
+def test_first_uploads_at_once_by_one_person(client, db, monkeypatch, n):
+    """Mode: AI off. A person with a profile row and no CV yet uploads
+    from n tabs at the same moment. Every upload answers 200, one file is
+    stored and held by the profile, nothing is remembered, and the
+    account deletion leaves nothing."""
+    bucket = FakeBucket(post_delay=0.3)
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db)
+
+    out = _burst(client, [_tab_upload(person, i) for i in range(1, n + 1)])
+
+    assert all(code == 200 for code, _, _ in out), _tally(out)
+    _upload_the_profile_holds(db, bucket, person[0])
+    assert len(bucket.objects) == 1, f"files are stored that nothing points at: {sorted(bucket.objects)}"
+    assert _remembered(db, person[0]) == set()
+    _erase_cleanly(client, db, bucket, person)
+
+
+@pytest.mark.parametrize("n", [2, 5])
+def test_first_uploads_at_once_with_no_profile_row(client, db, monkeypatch, n):
+    """Mode: AI off. A person with NO profile row yet uploads from n tabs
+    at the same moment; only one insert can succeed (user_id is unique).
+    Every upload answers 200 — the others replace the row the winner
+    inserted — and one file is stored and held by the profile."""
+    bucket = FakeBucket(post_delay=0.3)
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated_without_a_profile_row(db)
+    _they_all_see_no_row(monkeypatch, n)
+
+    out = _burst(client, [_tab_upload(person, i) for i in range(1, n + 1)])
+
+    assert all(code == 200 for code, _, _ in out), _tally(out)
+    _upload_the_profile_holds(db, bucket, person[0])
+    assert len(bucket.objects) == 1, f"files are stored that nothing points at: {sorted(bucket.objects)}"
+    assert _remembered(db, person[0]) == set()
+    _erase_cleanly(client, db, bucket, person)
+
+
+@pytest.mark.parametrize("n", [2, 5])
+def test_uploads_at_once_while_storage_refuses_deletes(client, db, monkeypatch, n):
+    """Mode: AI off, storage refusing. n tabs upload at once while every
+    delete answers 500. Every upload answers 200; every stored file but
+    the profile's is remembered; once storage answers again, the account
+    deletion takes them all."""
+    bucket = FakeBucket(post_delay=0.3, delay=0.2)
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db, _stored(bucket))
+    old = _profile_of(db, person[0]).cv_file_path
+    _they_all_read_before_any_moves(monkeypatch, n)
+    bucket.broken = True
+
+    out = _burst(client, [_tab_upload(person, i) for i in range(1, n + 1)])
+
+    assert all(code == 200 for code, _, _ in out), _tally(out)
+    won = _upload_the_profile_holds(db, bucket, person[0])
+    assert len(bucket.objects) == n + 1, "the outage must cost no file"
+    assert _remembered(db, person[0]) == set(bucket.objects) - {
+        _profile_of(db, person[0]).cv_file_path
+    }, "every file the profile does not hold must be remembered"
+    assert old in _remembered(db, person[0])
+    assert not _files_nobody_knows(db, bucket, person[0])
+    assert won in range(1, n + 1)
+
+    bucket.broken = False
+    _erase_cleanly(client, db, bucket, person)
+
+
+@pytest.mark.parametrize("n", [2, 5])
+def test_uploads_at_once_with_ai_on(client, db, monkeypatch, ai_queued, n):
+    """Mode: AI on, the drainer run by hand. n tabs upload at once. Every
+    upload answers 202 with ONE extraction queued; when it runs, the
+    provider is given the CV text of the upload the profile holds, and no
+    other tab's. Nothing is stored that nothing knows, and the account
+    deletion leaves nothing."""
+    bucket = FakeBucket(post_delay=0.3)
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    fake = _ai_on(monkeypatch)
+    person = _seated(db, _stored(bucket))
+    _they_all_read_before_any_moves(monkeypatch, n)
+
+    out = _burst(client, [_tab_upload(person, i) for i in range(1, n + 1)])
+
+    assert all(code == 202 for code, _, _ in out), _tally(out)
+    won = _upload_the_profile_holds(db, bucket, person[0])
+    assert _queued_jobs(db, person[0]) == 1, "one extraction for one profile"
+    assert len(bucket.objects) == 1, f"files are stored that nothing points at: {sorted(bucket.objects)}"
+    assert _remembered(db, person[0]) == set()
+
+    _drain()
+    prompts = [prompt for kind, prompt in fake.answered if kind == "extract"]
+    assert len(prompts) == 1
+    assert _tab_text(won) in prompts[0]
+    assert not any(_tab_text(i) in prompts[0] for i in range(1, n + 1) if i != won)
+    _erase_cleanly(client, db, bucket, person)
+
+
+def test_ten_people_two_tabs_each(client, db, monkeypatch):
+    """Mode: AI off, storage fine (a store takes 0.3 s). Ten people, two
+    tabs each: twenty uploads at the same moment, twice what the pool
+    (5 + 10) holds. Every upload answers 200 well inside the time limit,
+    each profile holds one of its own two uploads, one file per person is
+    stored, nothing is remembered, and every account deletion leaves
+    nothing."""
+    bucket = FakeBucket(post_delay=0.3, delay=0.1)
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    people = [_seated(db, _stored(bucket)) for _ in range(_MOST_TABS)]
+    # Not forced (see _they_all_read_before_any_moves): every upload holds
+    # its connection until that point, and twenty exceed the pool.
+
+    out = _burst(client, [_tab_upload(person, i) for person in people for i in (1, 2)])
+
+    assert all(code == 200 for code, _, _ in out), _tally(out)
+    assert len(bucket.objects) == _MOST_TABS, (
+        f"files are stored that nothing points at: {sorted(bucket.objects)}"
+    )
+    held = set()
+    for person in people:
+        assert _upload_the_profile_holds(db, bucket, person[0]) in (1, 2)
+        assert _remembered(db, person[0]) == set()
+        held.add(_profile_of(db, person[0]).cv_file_path)
+    assert set(bucket.objects) == held, "a stored file is held by nobody"
+
+    erased = _burst(client, [_erasure(person) for person in people])
+    assert all(code == 200 for code, _, _ in erased), _tally(erased)
+    assert bucket.objects == {}, f"erasure left files behind: {sorted(bucket.objects)}"
+    assert all(_is_tombstone(db, person[0]) for person in people)
+
+
+def test_an_open_draft_on_the_old_cv_while_two_uploads_race(client, db, monkeypatch):
+    """Mode: AI off. An open draft still uses the old CV while two tabs
+    upload at once. The draft keeps its file (nothing asks the bucket to
+    delete it, and nothing is remembered for it, as AC-3 says); the
+    upload that lost has its file deleted; the account deletion takes
+    the draft's file and the profile's."""
+    bucket = FakeBucket(post_delay=0.3)
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db, _stored(bucket))
+    uid, _ = person
+    old = _profile_of(db, uid).cv_file_path
+    _open_draft_on(db, uid, old)
+    _they_all_read_before_any_moves(monkeypatch, 2)
+
+    out = _burst(client, [_tab_upload(person, i) for i in (1, 2)])
+
+    assert all(code == 200 for code, _, _ in out), _tally(out)
+    won = _upload_the_profile_holds(db, bucket, uid)
+    assert set(bucket.objects) == {old, _profile_of(db, uid).cv_file_path}
+    assert old not in bucket.delete_requests
+    assert _remembered(db, uid) == set()
+    assert won in (1, 2)
+    _erase_cleanly(client, db, bucket, person)
+
+
+def test_a_draft_prepared_before_the_profile_moved_keeps_its_cv(client, db, monkeypatch):
+    """Mode: AI off. No draft uses the old CV when the upload checks, and
+    one is prepared in the moment before the profile moves off it. The
+    draft keeps its file, and the key stays written down (the check runs
+    again after the move). The account deletion takes both files."""
+    from app.services import cv_service
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db, _stored(bucket))
+    uid, _ = person
+    old = _profile_of(db, uid).cv_file_path
+    read = cv_service._open_draft_uses
+    prepared = []
+
+    def check_then_prepare(db_, user_id, cv_file_path):
+        needed = read(db_, user_id, cv_file_path)
+        if not prepared:
+            prepared.append(cv_file_path)
+            _open_draft_on(db, user_id, cv_file_path)  # committed before the profile moves
+        return needed
+
+    monkeypatch.setattr(cv_service, "_open_draft_uses", check_then_prepare)
+    assert _one_tab(client, person).status_code == 200
+
+    assert prepared == [old]
+    assert set(bucket.objects) == {old, _profile_of(db, uid).cv_file_path}
+    assert old not in bucket.delete_requests, "the draft's file was asked to be deleted"
+    assert _remembered(db, uid) == {old}
+    assert not _files_nobody_knows(db, bucket, uid)
+    _erase_cleanly(client, db, bucket, person)
+
+
+def test_an_upload_racing_a_generation_again(client, db, monkeypatch, ai_queued):
+    """Mode: AI on, the drainer run by hand. Eight times: a draft is ready
+    on CV A, and the person uploads CV B and generates the draft again at
+    the same moment. Whichever wins, every stored file of the person is
+    known, and the account deletion leaves nothing."""
+    bucket = FakeBucket(post_delay=0.05)
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    _ai_on(monkeypatch, tailor=True)
+    for _ in range(8):
+        person = _seated(db)
+        uid, headers = person
+        job_id = _approved_job(db, uid)
+        assert _upload_cv(client, person, _CV_A).status_code == 202
+        assert _prepare(client, person, job_id).status_code == 202
+        _drain()
+        a = _profile_of(db, uid).cv_file_path
+        assert _draft_state(db, uid, job_id) == ("ready", a)
+
+        out = _burst(
+            client,
+            [_tab_upload(person, 1), ("post", f"/api/v1/applications/draft/{job_id}",
+                                       headers, {"params": {"force": "true"}})],
+        )
+        _drain()
+
+        assert all(code in (200, 202) for code, _, _ in out), _tally(out)
+        assert not _files_nobody_knows(db, bucket, person[0])
+        _erase_cleanly(client, db, bucket, person)
+
+
+def _fails(what: str):
+    def failing(*args, **kwargs):
+        raise RuntimeError(what)
+
+    return failing
+
+
+def _request_session_commits(self) -> bool:
+    """The upload's own session (not a service session), as told by its
+    verified sign-in."""
+    return bool(self.info.get("rls_sub"))
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "in the draft check",
+        "before the old key is written down",
+        "in the compare-and-set",
+        "when the claim gives up",
+        "at the first commit",
+        "at the profile's commit",
+    ],
+)
+def test_a_failure_between_the_store_and_the_commit_writes_the_new_cv_down(
+    client, db, monkeypatch, where
+):
+    """Mode: AI off. The upload fails at one step after its file is
+    stored and before the profile points at it. The profile is exactly
+    as it was, the old file is still stored, the NEW file's key is
+    written down, and the account deletion removes it. (A row for the old
+    key too is harmless: the profile holds that file.)"""
+    from sqlalchemy.orm import Session
+
+    from app.core import database
+    from app.models import Profile
+    from app.services import cv_service
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db, _stored(bucket))
+    uid, _ = person
+    old = _profile_of(db, uid).cv_file_path
+    old_text = _profile_of(db, uid).cv_text
+    commit = Session.commit
+
+    def failing_commit(self):
+        if _request_session_commits(self) and (
+            where == "at the first commit"
+            or any(isinstance(row, Profile) for row in (*self.dirty, *self.new))
+        ):
+            raise RuntimeError("the commit failed")
+        return commit(self)
+
+    with monkeypatch.context() as scoped:
+        if where == "in the draft check":
+            scoped.setattr(cv_service, "_open_draft_uses", _fails(where), raising=False)
+        elif where == "before the old key is written down":
+            scoped.setattr(database, "release_transaction", _fails(where))
+        elif where == "in the compare-and-set":
+            scoped.setattr(cv_service, "_claim_profile_for", _fails(where), raising=False)
+        elif where == "when the claim gives up":
+            scoped.setattr(cv_service, "_UPLOAD_CLAIM_TRIES", 0, raising=False)
+        else:
+            scoped.setattr(Session, "commit", failing_commit)
+        with pytest.raises(Exception):  # noqa: B017, PT011 — the step's own error
+            _one_tab(client, person)
+
+    db.expire_all()
+    profile = _profile_of(db, uid)
+    assert (profile.cv_file_path, profile.cv_text) == (old, old_text), (
+        "the profile moved although the upload failed"
+    )
+    assert old in bucket.objects
+    stored = [key for key, content in bucket.objects.items() if content == _tab_body(1)]
+    assert len(stored) == 1
+    assert stored[0] in _remembered(db, uid), "the new file's key was not written down"
+    assert not _files_nobody_knows(db, bucket, uid)
+    _erase_cleanly(client, db, bucket, person)
+
+
+@pytest.mark.parametrize("where", ["at the refresh after the commit", "in the clean-up"])
+def test_a_failure_after_the_profile_commit_writes_nothing_down_for_the_new_file(
+    client, db, monkeypatch, where
+):
+    """Mode: AI off. The profile's commit succeeded and a later step of
+    the same upload fails. The profile holds the new file, so nothing is
+    written down for it; the old file's key stays written down for as
+    long as its clean-up has not deleted it, and the account deletion
+    leaves nothing."""
+    from sqlalchemy.orm import Session
+
+    from app.models import Profile
+    from app.services import cv_service
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db, _stored(bucket))
+    uid, _ = person
+    old = _profile_of(db, uid).cv_file_path
+    refresh = Session.refresh
+
+    def failing_refresh(self, instance, *args, **kwargs):
+        if isinstance(instance, Profile):
+            raise RuntimeError(where)
+        return refresh(self, instance, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        if where == "at the refresh after the commit":
+            scoped.setattr(Session, "refresh", failing_refresh)
+        else:
+            scoped.setattr(cv_service, "_retire_replaced_cv", _fails(where))
+        with pytest.raises(Exception):  # noqa: B017, PT011 — the step's own error
+            _one_tab(client, person)
+
+    profile = _profile_of(db, uid)
+    assert profile.cv_text == _tab_text(1), "the profile did not keep the committed upload"
+    new = profile.cv_file_path
+    assert new not in _remembered(db, uid), (
+        "the new file's key was written down although the profile points at it"
+    )
+    assert set(bucket.objects) == {old, new}, "the clean-up did not run: both files stay"
+    assert _remembered(db, uid) == {old}, "the old key must stay written down"
+    assert not _files_nobody_knows(db, bucket, uid)
+    _erase_cleanly(client, db, bucket, person)
+
+
+class _Died(Exception):
+    """A process gone between two steps. A stand-in: the real thing is a
+    child process killed with os._exit (outside this suite), because an
+    error that escapes the whole app stops the shared test client."""
+
+
+def test_a_process_death_before_the_delete_leaves_the_old_cv_written_down(
+    client, db, monkeypatch
+):
+    """Mode: AI off. The process dies the moment the profile points at the
+    new CV, before the old file is deleted. The old file's key was
+    written down before that move, so the account deletion still takes
+    the file."""
+    from app.services import cv_service
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db, _stored(bucket))
+    uid, _ = person
+    old = _profile_of(db, uid).cv_file_path
+
+    def gone(*args, **kwargs):
+        raise _Died("no step after the profile's commit ran")
+
+    monkeypatch.setattr(cv_service, "_retire_replaced_cv", gone)
+    with pytest.raises(_Died, match="no step after the profile's commit ran"):
+        _one_tab(client, person)
+
+    db.expire_all()
+    assert _profile_of(db, uid).cv_file_path != old
+    assert old in bucket.objects
+    assert old in _remembered(db, uid), (
+        "the old file's key was not written down before the profile moved"
+    )
+    assert _remembered(db, uid) == {old}, (
+        "the old key must be the only one written down: the profile holds the new file"
+    )
+    assert not _files_nobody_knows(db, bucket, uid)
+    _erase_cleanly(client, db, bucket, person)
+
+
+@pytest.mark.skipif(
+    engine.dialect.name != "postgresql",
+    reason="the connection is cut with pg_terminate_backend",
+)
+def test_the_connection_cut_before_the_commit_writes_the_new_cv_down(
+    client, db, monkeypatch
+):
+    """Mode: AI off, Postgres. The upload's own database connection is
+    terminated between the store and the profile's commit. The upload
+    fails, the new file's key is still written down (on another
+    connection), and the account deletion removes the file."""
+    from sqlalchemy import text
+    from sqlalchemy.orm import Session
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db, _stored(bucket))
+    uid, _ = person
+    old = _profile_of(db, uid).cv_file_path
+    commit = Session.commit
+    cut = []
+
+    def cut_then_commit(self):
+        if _request_session_commits(self) and not cut:
+            pid = self.execute(text("SELECT pg_backend_pid()")).scalar()
+            with engine.connect() as admin:  # the pool's own login: not the request role
+                cut.append(admin.execute(
+                    text("SELECT pg_terminate_backend(:pid)"), {"pid": pid}
+                ).scalar())
+        return commit(self)
+
+    monkeypatch.setattr(Session, "commit", cut_then_commit)
+    with pytest.raises(Exception):  # noqa: B017, PT011 — the lost connection
+        _one_tab(client, person)
+
+    assert cut == [True], "the connection was not cut"
+    db.expire_all()
+    assert _profile_of(db, uid).cv_file_path == old
+    assert old in bucket.objects
+    stored = [key for key, content in bucket.objects.items() if content == _tab_body(1)]
+    assert len(stored) == 1
+    assert stored[0] in _remembered(db, uid), "the new file's key was not written down"
+    assert not _files_nobody_knows(db, bucket, uid)
+    _erase_cleanly(client, db, bucket, person)
+
+
+def test_a_rollback_that_raises_does_not_lose_the_new_cv(client, db, monkeypatch):
+    """Mode: AI off. The profile's commit fails and the rollback that
+    follows raises too. The rollback's error is what the caller sees, but
+    the new file's key is still written down, and the account deletion
+    removes the file."""
+    from sqlalchemy.orm import Session
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db, _stored(bucket))
+    uid, _ = person
+    old = _profile_of(db, uid).cv_file_path
+    commit = Session.commit
+
+    def failing_commit(self):
+        if _request_session_commits(self):
+            raise RuntimeError("the commit failed")
+        return commit(self)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Session, "commit", failing_commit)
+        scoped.setattr(Session, "rollback", _fails("the rollback failed too"))
+        with pytest.raises(RuntimeError, match="the rollback failed too"):
+            _one_tab(client, person)
+
+    db.expire_all()
+    assert _profile_of(db, uid).cv_file_path == old
+    stored = [key for key, content in bucket.objects.items() if content == _tab_body(1)]
+    assert len(stored) == 1
+    assert stored[0] in _remembered(db, uid), "the new file's key was not written down"
+    assert not _files_nobody_knows(db, bucket, uid)
+    _erase_cleanly(client, db, bucket, person)
+
+
+def test_the_upload_goes_on_when_a_key_cannot_be_written_down(
+    client, db, monkeypatch, caplog
+):
+    """Mode: AI off, storage fine, no key can be written down (every
+    attempt to save one fails). The upload succeeds, the old file is
+    deleted — so nothing needed to be remembered — and the warning says
+    that the deletion is tried next."""
+    import logging
+
+    from app.services import file_deletions
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db, _stored(bucket))
+    uid, _ = person
+    old = _profile_of(db, uid).cv_file_path
+    with monkeypatch.context() as scoped:
+        scoped.setattr(file_deletions, "SessionLocal", lambda: _RefusedSession())
+        assert _one_tab(client, person).status_code == 200
+
+    assert old not in bucket.objects
+    assert _remembered(db, uid) == set()
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("the profile is moving off it" in text and "tried next" in text
+               for text in warnings), warnings
+    _erase_cleanly(client, db, bucket, person)
+
+
+def test_ordinary_uploads_leave_nothing_in_the_table(client, db, monkeypatch):
+    """Mode: AI off. A first upload, a re-upload, and a re-upload while an
+    open draft keeps the replaced file: after each, nothing is
+    remembered, and the account deletion leaves nothing."""
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db)
+    uid, _ = person
+
+    assert _one_tab(client, person, 1).status_code == 200
+    assert _remembered(db, uid) == set()
+    first = _profile_of(db, uid).cv_file_path
+
+    assert _one_tab(client, person, 2).status_code == 200
+    assert first not in bucket.objects
+    assert _remembered(db, uid) == set()
+    second = _profile_of(db, uid).cv_file_path
+
+    _open_draft_on(db, uid, second)
+    assert _one_tab(client, person, 3).status_code == 200
+    assert second in bucket.objects and second not in bucket.delete_requests
+    assert _remembered(db, uid) == set()
+    assert set(bucket.objects) == {second, _profile_of(db, uid).cv_file_path}
+    _erase_cleanly(client, db, bucket, person)
+
+
+def test_a_replaced_file_that_is_already_gone_drops_its_key(client, db, monkeypatch):
+    """Mode: AI off. The old file disappears from storage between the
+    moment its key is written down and the delete, which then answers
+    'object does not exist'. The key is dropped all the same: a delete
+    that did not raise means nothing is pending."""
+    from app.services import cv_service
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db, _stored(bucket))
+    uid, _ = person
+    old = _profile_of(db, uid).cv_file_path
+    read = cv_service._open_draft_uses
+    vanished = []
+
+    def check_then_vanish(db_, user_id, cv_file_path):
+        needed = read(db_, user_id, cv_file_path)
+        if not vanished:
+            vanished.append(bucket.objects.pop(old))
+        return needed
+
+    monkeypatch.setattr(cv_service, "_open_draft_uses", check_then_vanish)
+    assert _one_tab(client, person).status_code == 200
+
+    assert vanished, "the old file did not disappear"
+    assert bucket.delete_requests[-1] == old
+    assert _remembered(db, uid) == set(), (
+        "the delete answered 'object does not exist' and the key stayed"
+    )
+    _erase_cleanly(client, db, bucket, person)
+
+
+def test_an_upload_that_lost_the_race_takes_its_key_off_again(client, db, monkeypatch):
+    """Mode: AI off. Two tabs upload at once and both read the old key. The
+    upload that wins finishes its whole upload — the old file deleted, its
+    key dropped — while the other has yet to write that key down. The
+    losing upload writes it down after that, so it must take it off again:
+    nothing stays in the table for a file that is gone, one file is
+    stored, and the account deletion leaves nothing."""
+    from app.services import cv_service
+
+    bucket = FakeBucket()
+    _fake_bucket_storage(monkeypatch, bucket)
+    _plain_pdf(monkeypatch)
+    person = _seated(db, _stored(bucket))
+    uid, _ = person
+    old = _profile_of(db, uid).cv_file_path
+    _they_all_read_before_any_moves(monkeypatch, 2)
+    remember = cv_service._remember_failed_cv_deletion
+    retire = cv_service._retire_replaced_cv
+    winner_done = threading.Event()
+    writings = []  # every upload that sets out to write the old key down
+    retired = []  # the first clean-up of the old key is the winner's
+    loser_saw = {}
+
+    def remembering(user_id, storage_path, cause, **kwargs):
+        if storage_path != old:
+            return remember(user_id, storage_path, cause, **kwargs)
+        writings.append(storage_path)
+        if len(writings) == 2:  # the other upload of this key: it lost the race
+            winner_done.wait(10)  # held until the winner is done with the old key
+            loser_saw["the file is gone"] = old not in bucket.objects
+            session = SessionLocal()
+            try:
+                loser_saw["the key is dropped"] = old not in _remembered(session, uid)
+            finally:
+                session.close()
+        return remember(user_id, storage_path, cause, **kwargs)
+
+    def retiring(db_, user_id, replaced_path):
+        first = replaced_path == old and not retired
+        if first:
+            retired.append(replaced_path)
+        try:
+            return retire(db_, user_id, replaced_path)
+        finally:
+            if first:
+                winner_done.set()
+
+    monkeypatch.setattr(cv_service, "_remember_failed_cv_deletion", remembering)
+    monkeypatch.setattr(cv_service, "_retire_replaced_cv", retiring)
+
+    out = _burst(client, [_tab_upload(person, i) for i in (1, 2)])
+
+    assert all(code == 200 for code, _, _ in out), _tally(out)
+    assert loser_saw == {"the file is gone": True, "the key is dropped": True}, (
+        "the losing upload did not reach the old key after the winner dropped it"
+    )
+    assert bucket.delete_requests.count(old) == 2, bucket.delete_requests
+    assert _upload_the_profile_holds(db, bucket, uid) in (1, 2)
+    assert set(bucket.objects) == {_profile_of(db, uid).cv_file_path}
+    assert _remembered(db, uid) == set(), (
+        "the key the losing upload wrote down stayed for a file that is gone"
+    )
+    assert not _files_nobody_knows(db, bucket, uid)
+    _erase_cleanly(client, db, bucket, person)

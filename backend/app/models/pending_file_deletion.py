@@ -10,18 +10,23 @@ stayed stored for good, and the route had just answered 'erased'.
 
 This table is the memory that closes that gap. BEFORE the rows die, the
 erasure writes every storage key it is about to orphan here, on the
-SERVICE session, in its own committed transaction. A re-upload whose
-replaced file could not be deleted remembers its key the same way. A
-key is forgotten only once its file is deleted, or the storage service
-says the object does not exist — so the person's next erasure call
-(and nobody else's) retries exactly what is left.
+SERVICE session, in its own committed transaction. A CV upload writes
+down, before the profile moves off it, the key of the file it replaces
+(unless an open draft still uses that file), and the new file's key
+when the upload fails before the profile points at it. A draft that is
+generated again writes down the CV it stops pointing at. A key is
+forgotten only once its file is deleted, or the storage service says
+the object does not exist — so the person's next erasure call (and
+nobody else's) retries exactly what is left. A remembered key may still
+be in use (one of two drafts on the same CV can move on while the other
+keeps it), so nothing but the file's deletion drops a row.
 
 The column is supabase_uid, NOT user_id, on purpose: tests/test_units
 requires every table with a user_id column to be covered by the RLS
 own_rows policy (readable by request sessions), and this table must be
 readable by NOBODY through the Data API — it is a locked service table
-(app/core/rls_sql.LOCKED_SERVICE_TABLES), written only by the erasure
-and re-upload paths on the service session.
+(app/core/rls_sql.LOCKED_SERVICE_TABLES), written only by those paths
+on the service session.
 """
 
 from sqlalchemy import Column, DateTime, Integer, String, Uuid

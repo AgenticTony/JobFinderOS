@@ -21,6 +21,7 @@ import os
 import uuid
 from typing import Optional, Tuple
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Profile
@@ -220,6 +221,75 @@ def build_profile_context(
     return context
 
 
+_UPLOAD_CLAIM_TRIES = 5  # re-claims when another upload moved the profile first
+
+
+def _open_draft_uses(db: Session, user_id, cv_file_path) -> bool:
+    """An open draft that snapshotted this CV: its package needs the file."""
+    from app.models import ApplicationDraft
+
+    return db.query(ApplicationDraft.id).filter(
+        ApplicationDraft.user_id == user_id, ApplicationDraft.cv_file_path == cv_file_path,
+        ApplicationDraft.status != "submitted",
+    ).first() is not None
+
+
+def _claim_profile_for(db: Session, user_id, path: str):
+    """Point the person's profile row at a newly stored CV; returns (the
+    profile, the key the row held before, or None).
+
+    Two uploads of one person can overlap (two tabs), so the row moves by
+    compare-and-set on the key it held when it was read; an upload that
+    lost re-reads and replaces what the winner put there, instead of
+    leaving the winner's file stored with nothing knowing it. The caller
+    fills in the rest of the row and commits, so file, text, name and
+    size always come from one upload. Before the row moves off a key no
+    open draft still uses, the key is remembered until its file is gone.
+    A first upload inserts the row; one that lost that insert to another
+    first upload claims the winner's row."""
+    from app.core.database import release_transaction
+
+    for _ in range(_UPLOAD_CLAIM_TRIES):
+        profile = db.query(Profile).filter(Profile.user_id == user_id).first()
+        if profile is None:
+            db.add(Profile(user_id=user_id, is_active=1, cv_file_path=path))
+            try:
+                db.flush()
+            except IntegrityError:  # another first upload got there first
+                db.rollback()
+                continue
+            return db.query(Profile).filter(Profile.user_id == user_id).one(), None
+        replaced = profile.cv_file_path
+        kept = replaced is None or _open_draft_uses(db, user_id, replaced)
+        if not kept:
+            release_transaction(db)
+            _remember_failed_cv_deletion(
+                user_id, replaced, None, why="the profile is moving off it",
+                at_stake="its deletion is tried next; if that fails too, the file "
+                         "is an orphan the operator must purge",
+            )
+        held = (
+            Profile.cv_file_path.is_(None) if replaced is None
+            else Profile.cv_file_path == replaced
+        )
+        moved = (
+            db.query(Profile)
+            .filter(Profile.user_id == user_id, held)
+            .update({"cv_file_path": path}, synchronize_session=False)
+        )
+        if moved:
+            return profile, replaced
+        db.rollback()
+        if not kept:
+            # Another upload moved the profile first and owns this key now.
+            # Retire it all the same: the key this upload wrote down must not
+            # outlive a file that upload has already deleted.
+            _retire_replaced_cv(db, user_id, replaced)
+    raise RuntimeError(
+        f"Upload of {path} (user={user_id}): the profile kept moving under it"
+    )
+
+
 def create_or_replace_profile_from_cv(
     db: Session,
     file_content: bytes,
@@ -252,7 +322,52 @@ def create_or_replace_profile_from_cv(
     # Profile.cv_file_name's business (set below from the RAW name), and
     # logging it would reintroduce the name this change removes.
     path, _safe_name = _store_cv_file(file_content, filename)
+    # The file is stored from here on: whatever fails before the profile
+    # points at it, its key is written down first.
+    try:
+        profile, replaced_path = _save_uploaded_cv(
+            db, path, cv_text, filename, file_content, user_id=user_id, extract=extract
+        )
+    except Exception:
+        try:
+            db.rollback()
+        finally:
+            # Even when the rollback itself fails (a connection that died):
+            # the row is written on another connection.
+            _remember_failed_cv_deletion(
+                user_id, path, None, why="the upload failed before the profile pointed "
+                "at it", at_stake="the file is an orphan the operator must purge",
+            )
+        raise
+    db.refresh(profile)
 
+    # P1-5a: the NEW object is safely committed — retire the one it
+    # replaced. This runs AFTER the commit so a failed delete can never
+    # roll back the upload itself.
+    if replaced_path and replaced_path != path:
+        _retire_replaced_cv(db, user_id, replaced_path)
+    # Beta onboarding (2026-09-03): the CV parse is the first moment we
+    # know the user's name — sync it onto the Resend contact so drip
+    # emails 2-6 greet personally (the contact starts as "there").
+    # Post-commit and best-effort by contract: a Resend hiccup must
+    # never fail the upload.
+    if extract:
+        # Deferred uploads sync when run_extract_job lands the name.
+        _sync_contact_first_name(db, profile, user_id=user_id)
+
+    # No file name here (cv-key-no-filename): it is typically the person's
+    # own name, and this record outlives the CV. The profile id and user
+    # id stay — they are what an operator joins on.
+    logger.info("Saved profile id=%s (user=%s)", profile.id, user_id)
+    return profile
+
+
+def _save_uploaded_cv(db: Session, path: str, cv_text: str, filename: str,
+                      file_content: bytes, *, user_id,
+                      extract: bool = True) -> Tuple[Profile, Optional[str]]:
+    """The upload from the stored file to the profile's commit. Returns
+    the profile and the key the row held before, or None; from the commit
+    on, the profile knows the new file."""
     extracted: Optional[dict] = None
     if not extract:
         pass
@@ -266,10 +381,7 @@ def create_or_replace_profile_from_cv(
 
     # Per-user: replace THIS user's profile if it exists (the singleton
     # takeover — second upload stealing the whole app — died with this)
-    profile = db.query(Profile).filter(Profile.user_id == user_id).first()
-    replaced_path = profile.cv_file_path if profile is not None else None
-    if profile is None:
-        profile = Profile(user_id=user_id, is_active=1)
+    profile, replaced_path = _claim_profile_for(db, user_id, path)
     profile.cv_text = cv_text
     profile.cv_file_path = path
     profile.cv_file_name = filename.rsplit("/", 1)[-1]
@@ -299,27 +411,7 @@ def create_or_replace_profile_from_cv(
         )
     db.add(profile)
     db.commit()
-    db.refresh(profile)
-
-    # P1-5a: the NEW object is safely committed — retire the one it
-    # replaced. This runs AFTER the commit so a failed delete can never
-    # roll back the upload itself.
-    if replaced_path and replaced_path != path:
-        _retire_replaced_cv(db, user_id, replaced_path)
-    # Beta onboarding (2026-09-03): the CV parse is the first moment we
-    # know the user's name — sync it onto the Resend contact so drip
-    # emails 2-6 greet personally (the contact starts as "there").
-    # Post-commit and best-effort by contract: a Resend hiccup must
-    # never fail the upload.
-    if extract:
-        # Deferred uploads sync when run_extract_job lands the name.
-        _sync_contact_first_name(db, profile, user_id=user_id)
-
-    # No file name here (cv-key-no-filename): it is typically the person's
-    # own name, and this record outlives the CV. The profile id and user
-    # id stay — they are what an operator joins on.
-    logger.info("Saved profile id=%s (user=%s)", profile.id, user_id)
-    return profile
+    return profile, replaced_path
 
 
 def _sync_contact_first_name(db: Session, profile: Profile, *, user_id) -> None:
@@ -348,27 +440,25 @@ def _retire_replaced_cv(db: Session, user_id, replaced_path: str) -> None:
     that outlived GDPR deletion. Kept alive ONLY when a still-open draft
     snapshotted it: that draft's package must be able to attach the CV it
     was tailored from (erasure sweeps snapshot paths when the account
-    dies, and a kept file is never a pending deletion). Best-effort by
-    design — a storage hiccup logs a warning and never fails the upload
-    (the new object is already stored) — but the failed key is
-    REMEMBERED (pending_file_deletions), so the person's account
-    deletion still finds and deletes that file instead of leaving it
-    stored for good with nothing pointing at it.
+    dies; the draft check runs again here, after the profile moved, so a
+    draft prepared in between keeps its file). Best-effort by design — a
+    storage hiccup logs a warning and never fails the upload (the new
+    object is already stored) — but the failed key is REMEMBERED
+    (pending_file_deletions), so the person's account deletion still
+    finds and deletes that file instead of leaving it stored for good
+    with nothing pointing at it.
+
+    The key is remembered before the profile moves off it
+    (_claim_profile_for) and dropped once the file is gone. A remembered
+    key may still be in use by another draft, so only the file's own
+    deletion drops a row, and a clean-up job must check profiles and
+    drafts first.
     """
     from app.core.database import release_transaction
-    from app.models import ApplicationDraft
+    from app.services.file_deletions import forget_pending_deletion
     from app.services.storage import get_storage
 
-    still_needed = (
-        db.query(ApplicationDraft.id)
-        .filter(
-            ApplicationDraft.user_id == user_id,
-            ApplicationDraft.cv_file_path == replaced_path,
-            ApplicationDraft.status != "submitted",
-        )
-        .first()
-    )
-    if still_needed:
+    if _open_draft_uses(db, user_id, replaced_path):
         logger.info(
             "Keeping replaced CV object %s — still snapshotted by an open "
             "draft (erasure will sweep it when the account is deleted)",
@@ -387,34 +477,39 @@ def _retire_replaced_cv(db: Session, user_id, replaced_path: str) -> None:
             "is stored; orphan cleanup did not complete: %s",
             replaced_path, user_id, e,
         )
-        _remember_failed_cv_deletion(user_id, replaced_path, e)
+        _remember_failed_cv_deletion(
+            user_id, replaced_path, e, why="its deletion failed; erasure must come "
+            "back for it", at_stake="the file is an orphan the operator must purge",
+        )
+    else:
+        # Gone, or never there: nothing is pending for it any more.
+        try:
+            forget_pending_deletion(user_id, replaced_path)
+        except Exception as e:  # noqa: BLE001 — a stale row, not a lost file
+            logger.warning("Could not drop the pending deletion of CV object %s "
+                           "(user=%s): %s — a stale row, no file to purge",
+                           replaced_path, user_id, e)
     finally:
         # ...and back on this worker thread: the route reads the session on
         # the event loop, where a checkout waits with the whole API behind it.
         db.connection()
 
 
-def _remember_failed_cv_deletion(user_id, storage_path: str, cause: Exception) -> None:
-    """Remember a storage key whose object could not be deleted, so the
-    person's erasure retries it later (app/services/file_deletions.py).
-    Best-effort like the cleanup it backs up: a database hiccup here
-    must not fail an upload that has already succeeded — it is logged
-    (the operator's only signal that this file is now an orphan)."""
+def _remember_failed_cv_deletion(user_id, storage_path: str, cause, *, why, at_stake) -> None:
+    """Remember a storage key so the person's erasure comes back for its
+    file (app/services/file_deletions.py): after a failed deletion, before
+    the profile moves off it, or after a failed upload. Best-effort: a
+    database hiccup here must not fail an upload — it is logged, and
+    `at_stake` says what is then at risk."""
     from app.services.file_deletions import remember_pending_deletion
 
     try:
         if remember_pending_deletion(user_id, storage_path):
-            logger.info(
-                "Remembered replaced CV object %s (user=%s) — its deletion "
-                "failed and erasure must come back for it",
-                storage_path, user_id,
-            )
+            logger.info("Remembered CV object %s (user=%s): %s", storage_path, user_id, why)
     except Exception as remember_error:  # never fail the upload
         logger.warning(
-            "Could not remember the replaced CV object %s (user=%s) either "
-            "— deletion failed (%s) and the key was not stored (%s); the "
-            "file is an orphan the operator must purge",
-            storage_path, user_id, cause, remember_error,
+            "Could not remember CV object %s (user=%s): %s, and the key was "
+            "not stored (%s) — %s", storage_path, user_id, why, remember_error, at_stake,
         )
 
 
