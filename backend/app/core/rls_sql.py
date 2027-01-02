@@ -65,6 +65,14 @@ LOCKED_SERVICE_TABLES = [
     "system_locks",
     "alembic_version",
     "signup_waitlist",
+    # Memory of storage keys their files must not outlive. It holds no
+    # user_id column (that would put it in the own_rows list and make it
+    # readable by request sessions) and no request ever needs it. Written
+    # on the service session by the erasure, by a CV upload (the key the
+    # profile is about to move off, and the new file's key when the upload
+    # fails) and by a draft that is generated again; a key leaves only
+    # when its file is gone.
+    "pending_file_deletions",
 ]
 
 

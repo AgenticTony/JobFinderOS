@@ -28,10 +28,36 @@ logger = logging.getLogger(__name__)
 _UPLOADS_DIR = Path(__file__).resolve().parent.parent.parent / "uploads"
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
+#: The statuses Supabase Storage answers with when the OBJECT is not
+#: there: 404 is today's shape, 400 the older one. Either way the body
+#: must say so too — a 404/400 about something else (a missing bucket,
+#: a bare Not Found, a proxy's HTML error page) is a failure the caller
+#: has to hear about, not "nothing to delete".
+_ABSENT_STATUSES = (404, 400)
+
 
 def safe_name(name: str) -> str:
     """Filesystem/object-safe name (same rule the CV endpoint has always used)."""
     return _SAFE_NAME.sub("-", name).strip("-") or "upload"
+
+
+def _object_absent(resp: httpx.Response) -> bool:
+    """True when the service's own answer says the object is not there:
+    a 404/400 whose JSON body carries code 'NoSuchKey' or message
+    'Object not found'. Anything else — including a body that does not
+    parse — is not an absence."""
+    if resp.status_code not in _ABSENT_STATUSES:
+        return False
+    try:
+        payload = resp.json()
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    return (
+        payload.get("code") == "NoSuchKey"
+        or payload.get("message") == "Object not found"
+    )
 
 
 class StorageBackend(Protocol):
@@ -44,7 +70,10 @@ class StorageBackend(Protocol):
         ...
 
     def delete(self, key: str) -> bool:
-        """Delete the object at a key; True if something was removed."""
+        """Delete the object at a key: True if something was removed,
+        False if the object does not exist. Any other outcome — another
+        status, an unparseable answer, a connection failure — raises:
+        callers must never read a failure as 'nothing to delete'."""
         ...
 
 
@@ -109,17 +138,42 @@ class SupabaseStorage:
             return resp.content
 
     def delete(self, key: str) -> bool:
+        """Three outcomes, told apart (they are different facts):
+
+        True  — 200/204: the object was there and is gone now.
+        False — the service's own 'this object does not exist' answer
+                (404, or 400 in Supabase's older form, with the
+                NoSuchKey / 'Object not found' body): nothing to delete,
+                which for erasure is the same success as deleting it.
+                Also a key that is a local path (it starts with '/'):
+                nothing is stored under it.
+        raise — anything else: 500/403/429, a missing bucket, a body
+                that is not the absent-object one, a connection error.
+                Every one of these used to come back as False, which
+                read exactly like 'nothing to delete' — the erasure
+                reported itself complete with the CV still stored. The
+                raised error names the HTTP status and the OBJECT key;
+                it never names the service key (the request headers are
+                not part of any error message).
+        """
         # DELETE /storage/v1/object/{bucket}/{path} (supabase.com/docs/
         # reference/api/storage-delete — the official removal endpoint)
+        if key.startswith("/"):
+            # A local path from before Supabase Storage is never a bucket key.
+            logger.warning("Supabase Storage delete skipped: the key is a local path")
+            return False
         bucket, _, object_path = key.partition("/")
         url = f"{settings.SUPABASE_URL.rstrip('/')}/storage/v1/object/{bucket}/{object_path}"
-        try:
-            with httpx.Client(timeout=httpx.Timeout(10, read=30)) as client:
-                resp = client.delete(url, headers=self._headers())
-                return resp.status_code in (200, 204)
-        except Exception as e:  # noqa: BLE001 — never fail erasure over storage
-            logger.warning("Supabase delete failed for %s: %s", key, e)
+        with httpx.Client(timeout=httpx.Timeout(10, read=30)) as client:
+            resp = client.delete(url, headers=self._headers())
+        if resp.status_code in (200, 204):
+            return True
+        if _object_absent(resp):
             return False
+        raise RuntimeError(
+            f"Supabase Storage delete failed for {key}: "
+            f"HTTP {resp.status_code}"
+        )
 
 
 def get_storage() -> StorageBackend:

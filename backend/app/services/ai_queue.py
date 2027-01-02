@@ -185,6 +185,9 @@ def extraction_view(db: Session, profile) -> Optional[dict]:
         job.finished_at is None or job.finished_at < utc_now() - timedelta(days=1)
     ):
         return None
+    # job_view counts the queue on a second session; the caller is a worker thread.
+    from app.core.database import release_transaction
+    release_transaction(db)
     return job_view(job)
 
 

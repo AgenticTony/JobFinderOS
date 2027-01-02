@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_authenticated_user
-from app.core.database import SessionLocal, get_db
+from app.core.database import SessionLocal, get_db, release_transaction
 from app.models import (
     AIUsage,
     Application,
@@ -131,7 +131,8 @@ def delete_account(
 
 def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
     """The idempotent local half of erasure, in retry-safe order:
-    children → telemetry → commit → CV files → tombstone."""
+    remember CV keys → children → telemetry → commit → CV files →
+    tombstone."""
     # Same request-scoped session the dependency used — no re-fetch
     # needed since MIG-WO2 (auth no longer runs on a second session).
     profile = get_active_profile(db, user_id=uid)
@@ -154,6 +155,26 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
         .all()
     ):
         cv_paths.add(snap)
+
+    # The keys are remembered BEFORE the rows that hold them die —
+    # pending_file_deletions, on the SERVICE session, each key in its own
+    # committed write (app/services/file_deletions.py). Once the rows
+    # below are gone nothing anywhere points at these files, so a file
+    # that cannot be deleted would be an unaddressable orphan while the
+    # route answered 'erased'; remembered, the person's next erasure call
+    # retries it. Nothing has been deleted yet, so a failure here leaves
+    # the person exactly as they were — remembering may not happen after
+    # the fact, because there may be no 'after'. It also may not happen
+    # inside the row transaction below: this request session holds the
+    # database's write lock from the first delete to its commit, and the
+    # service session's write would deadlock against it on SQLite.
+    from app.services.file_deletions import remember_pending_deletions
+
+    # The remembering opens a second session on the pool (5 + 10) while the
+    # reads above leave the request session holding a connection: fifteen
+    # erasures at once each held one, waited 30 s for another, and answered 500.
+    release_transaction(db)
+    remember_pending_deletions(uid, cv_paths)
 
     # DELETE ORDER MATTERS (P0-2, live-confirmed): applications reference
     # drafts AND matches (draft_id, match_id), drafts reference matches
@@ -236,30 +257,38 @@ def _erase_local_rows(db: Session, user: User, uid, user_email: str) -> None:
     # pins this). Review round 3 hardened the other side: a storage
     # failure here would previously warn-and-continue into the
     # tombstone, converging to a silent wrong "erased" with the CV
-    # surviving in the bucket and the rows gone (paths no longer
-    # reconstructible). Instead it now FAILS LOUDLY before the
-    # tombstone: the route's alarm wrapper fires (critical + Sentry)
-    # with the exact surviving object keys in the message, so the
-    # operator purges them from storage. Residual, accepted and
-    # documented: a RETRY after this failure cannot re-learn the paths
-    # (rows already gone) and will tombstone — the alarm is the
-    # reconciliation path, not the retry.
+    # surviving in the bucket and the rows gone. Instead it FAILS LOUDLY
+    # before the tombstone: the route's alarm wrapper fires (critical +
+    # Sentry) with the exact surviving object keys in the message.
+    #
+    # The retry is a real retry now: the keys are remembered, so this
+    # loop covers the paths collected above AND everything a re-upload
+    # (or an earlier failed erasure) left behind — this person's, never
+    # anyone else's. A key leaves the table only when its file is
+    # deleted or the storage service says the object does not exist
+    # (delete() -> False), which is why a file that is already missing
+    # does not stop the erasure.
+    from app.services.file_deletions import forget_pending_deletion, pending_deletions
     from app.services.storage import get_storage
 
     deleted_files = 0
     failed_paths = []
-    for cv_path in sorted(p for p in cv_paths if p):
+    for cv_path in sorted(pending_deletions(uid)):
         try:
             if get_storage().delete(cv_path):
                 deleted_files += 1
         except Exception:
             failed_paths.append(cv_path)
             logger.warning("GDPR delete: CV removal failed for %s", cv_path)
+        else:
+            # Gone, or never there — either way nothing is pending.
+            forget_pending_deletion(uid, cv_path)
     if failed_paths:
         raise RuntimeError(
             f"CV object deletion failed — surviving storage keys: "
-            f"{sorted(failed_paths)} (operator must purge these; the "
-            "retry cannot reconstruct them)"
+            f"{sorted(failed_paths)} (they stay remembered in "
+            "pending_file_deletions; the person's next erasure call "
+            "retries them, and the operator may purge them directly)"
         )
 
     # The users row becomes a TOMBSTONE — the LAST durable step (route
